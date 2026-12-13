@@ -57,6 +57,7 @@ INSTR = {
 }
 # Временно: всё, кроме голосов тем и фортепиано, молчит; тематический материал перекладывается
 DRAFT_ROUTE = {"cel": "pfR", "echo": "pfE", "cb": "pf"}
+DRAFT_PIANO = True  # пока скелет не утверждён, все голоса звучат программой 0 GM (рояль)
 DRAFT_MUTE = {"vn1", "vn2", "vib", "bell", "hum", "glass", "ph1", "ph2"}
 
 MAJOR = [0, 2, 4, 5, 7, 9, 11]
@@ -91,6 +92,7 @@ CURVES = {
     "tense": (70, 118, 0.9, 110),
     "resolve": (80, 104, 0.35, 52),
     "fade": (72, 96, 0.3, 40),
+    "auto": (58, 100, 0.55, 64),
 }
 
 
@@ -213,11 +215,23 @@ def write_midi(path, parts):
                 pt.ev[src], pt.cc[src] = [], []
         for k in DRAFT_MUTE:
             pt.ev[k], pt.cc[k] = [], []
+        # дорожки без фразовых кривых (аккомпанемент, бас) получают дугу CC11 на каждые до 8 долей
+        for k, notes in pt.ev.items():
+            spans = sorted(pt.cc[k])
+            for s0, d0, _x, _v in sorted(notes):
+                if any(a - 1e-6 <= s0 < b for a, b, _c in spans):
+                    continue
+                last = [e for e in pt.cc[k] if e[2] == "auto"]
+                if last and s0 < last[-1][1] and s0 - last[-1][0] < 8.0:
+                    pt.cc[k][pt.cc[k].index(last[-1])] = (last[-1][0], max(last[-1][1], s0 + d0), "auto")
+                else:
+                    pt.cc[k].append((s0, s0 + d0, "auto"))
+                spans = sorted(pt.cc[k])
     used = [k for k in ORDER if any(pt.ev[k] for pt in parts)]
     for ch_i, k in enumerate(used):
         ch = ch_i if ch_i < 9 else ch_i + 1
         name, prog = INSTR[k]
-        ev = [(0, 0, meta(0x03, name.encode("utf-8"))), (0, 1, bytes([0xC0 | ch, prog])),
+        ev = [(0, 0, meta(0x03, name.encode("utf-8"))), (0, 1, bytes([0xC0 | ch, 0 if DRAFT_PIANO else prog])),
               (0, 1, bytes([0xB0 | ch, 11, 96]))]
         off = 0.0
         for pt in parts:
