@@ -400,7 +400,7 @@ def assert_no_overlap(tracks_events, label):
                 active[data[1]] = 0
 
 
-def write_midi(path, parts, orch, gap=2.0, keys=False, chords=False):
+def write_midi(path, parts, orch, gap=2.0, keys=False, chords=False, pivots=False):
     tracks = []
     head = [(0, 0, meta(0x03, "Тот, кто остался".encode("utf-8"))),
             (0, 0, meta(0x51, struct.pack(">I", 1000000)[1:])),
@@ -413,6 +413,8 @@ def write_midi(path, parts, orch, gap=2.0, keys=False, chords=False):
             head.append((tick, 0, meta(0x59, struct.pack(">bB", KEY_SF[pt.key], 0))))
             head.append((tick, 0, meta(0x51, struct.pack(">I", 1000000)[1:])))
             head.append((tick, 0, meta(0x58, bytes([4, 2, 24, 8]))))
+        if pivots and parts.index(pt) > 0:  # стык через удержание тоники
+            head.append((tick, 1, meta(0x06, pivot_label(parts[parts.index(pt) - 1], pt).encode("utf-8"))))
         if chords:  # аккорды H(t) маркерами
             for c in pt.harmony.chords:
                 head.append((int(round((off + c.start) * TPQ)), 2,
@@ -890,14 +892,21 @@ def _parallels(p, b):
     return bad
 
 
-def canvas_voicings(tl):
+def canvas_voicings(tl, first=None):
     """Расположения H(t) части: бас аккорда в басу, все звуки аккорда, плавное голосоведение,
-    без параллельных квинт и октав, с разрешением вводного тона и септимы."""
+    без параллельных квинт и октав, с разрешением вводного тона и септимы. first: расположение
+    первого аккорда задано снаружи (удержанная тоника предыдущей части на стыке сборки)."""
     prev, prev_ch, res = None, None, []
-    for ch in tl.chords:
+    for i, ch in enumerate(tl.chords):
         cs = _canvas_candidates(ch)
         if not cs:
             raise ValueError(f"нет расположения полотна для {ch.describe()} в {ch.start}")
+        if i == 0 and first is not None:
+            if tuple(first) not in cs:
+                raise ValueError(f"удержанное расположение {first} не годится для {ch.describe()}")
+            res.append(tuple(first))
+            prev, prev_ch = tuple(first), ch
+            continue
 
         def cost(v, prev=prev, prev_ch=prev_ch):
             c = 0.0
@@ -920,12 +929,14 @@ def canvas_voicings(tl):
     return res
 
 
-def build_harmony_canvas(pt):
+def build_harmony_canvas(pt, first=None):
     """Гармоническое полотно части: на каждый отрезок H(t) один аккорд длиной в отрезок."""
     q = Part(pt.title, pt.key, pt.harmony, tail=pt.tail)
     q.ev = {k: [] for k in CANVAS_VOICES}
     q.cc = {k: [] for k in CANVAS_VOICES}
-    for ch, v in zip(pt.harmony.chords, canvas_voicings(pt.harmony)):
+    vs = canvas_voicings(pt.harmony, first)
+    q.voicings = vs
+    for ch, v in zip(pt.harmony.chords, vs):
         for k, x in zip(CANVAS_VOICES, v):
             q.n(k, ch.start, ch.dur - CANVAS_GAP, x, 60, line=k, role="harmony")
     q.length = pt.length
@@ -946,19 +957,117 @@ def build_melody_layer(pt):
     return q
 
 
+# Стыки сборок через удержание тоники (сообщение Леонида 7387). Части идут по восходящим квинтам
+# (Bb, F, C, G, D, A), каждая часть 2..6 начинается с IV своей тональности, а это тоника предыдущей
+# части. На стыке тоническое трезвучие предыдущей части не снимается: звуки последнего аккорда, которые
+# держатся до конца части, тянутся через стык и дальше звучат как IV следующей части до конца её первого
+# отрезка H(t), без переартикуляции. Если в начале следующей части на той же дорожке стоит та же высота,
+# это одна и та же удержанная нота (нота следующей части поглощается). Тишина после последнего аккорда
+# (хвост) внутри сборки не нужна: следующая часть начинается ровно на конце H(t) предыдущей, в момент,
+# когда удержанная тоника становится субдоминантой. Хвост остаётся только у шестой части.
+PIVOT_END_GAP = 0.05  # доли: удержание снимается чуть раньше смены первого аккорда следующей части
+PIVOT_SKIP = ("bell",)  # колокольчик ударный, его не тянут
+
+
+def seam_lengths(parts):
+    """Длина части внутри сборки: до конца H(t) у частей 1..5, полная у шестой."""
+    return [pt.harmony.end if i < len(parts) - 1 else pt.length for i, pt in enumerate(parts)]
+
+
+def seam_offsets(parts):
+    out, acc = [], 0.0
+    for ln in seam_lengths(parts):
+        out.append(acc)
+        acc += ln
+    return out
+
+
+def pivot_label(prev_pt, pt):
+    return (f"Удержание: {NN[prev_pt.harmony.tonic]} = I в {prev_pt.key} = IV в {pt.key}")
+
+
+def apply_pivot_holds(layer):
+    """Удержание тоники на стыках слоя (копии частей). Возвращает новый список частей и отчёт по стыкам:
+    [(номер следующей части, [(голос, высота, начало в предыдущей, конец относительно стыка)])]."""
+    import copy
+    parts = [copy.deepcopy(pt) for pt in layer]
+    for pt in parts:
+        sanitize_model(pt)
+    lens = seam_lengths(parts)
+    report = []
+    for i in range(len(parts) - 1):
+        a, b = parts[i], parts[i + 1]
+        last, first = a.harmony.chords[-1], b.harmony.chords[0]
+        assert first.roman == "IV" and first.root == a.harmony.tonic and set(first.tones) == set(last.tones),             f"стык {i + 1}-{i + 2}: первый аккорд не IV = тоника предыдущей части"
+        L = lens[i]
+        hold_to = first.start + first.dur - PIVOT_END_GAP
+        held = []
+        for k, notes in a.ev.items():
+            if k in PIVOT_SKIP or not notes:
+                continue
+            tend = max(s0 + d0 for s0, d0, *_r in notes)
+            if tend <= last.start + 1e-6:
+                continue
+            idx = [j for j, (s0, d0, x, v, lid) in enumerate(notes)
+                   if abs(s0 + d0 - tend) < 1e-6 and x % 12 in last.tones]
+            if not idx:
+                continue
+            nxt = sorted(b.ev[k])
+            # многоголосная дорожка: держит аккорд (легато линии с нахлёстом 0.04 доли не в счёт)
+            poly = len(idx) > 1 or any(n2[0] < n1[0] + n1[1] - 0.25 for n1, n2 in zip(nxt, nxt[1:]))
+            drop = set()
+            for j in idx:
+                s0, d0, x, v, lid = notes[j]
+                end = hold_to
+                for n in nxt:
+                    ns, nd, nx = n[0], n[1], n[2]
+                    if ns >= end - 1e-6:
+                        break
+                    if nx == x:
+                        if ns <= 1e-6:  # та же высота в начале следующей части: одна удержанная нота
+                            drop.add(n)
+                            end = max(end, ns + nd)
+                            continue
+                        end = min(end, ns - GAP)
+                        break
+                    if not poly or nx % 12 not in first.tones:
+                        end = min(end, ns - GAP)
+                        break
+                if end <= 1e-6:
+                    end = 0.0
+                notes[j] = (s0, L + end - s0, x, v, lid)
+                held.append((k, x, s0, round(end, 3)))
+            b.ev[k] = [n for n in b.ev[k] if n not in drop]
+        report.append((i + 2, held))
+    for pt, ln in zip(parts, lens):
+        pt.length = ln
+    return parts, report
+
+
 def suite_layers(parts, orch):
-    """Три сборки: (ключ, части слоя, оркестровка, доп. параметры write_midi)."""
-    return [
-        ("harmony", [build_harmony_canvas(pt) for pt in parts], CANVAS_ORCH, {"chords": True}),
-        ("melody", [build_melody_layer(pt) for pt in parts], orch, {}),
-        ("build", parts, orch, {}),
-    ]
+    """Три сборки: (ключ, части слоя, оркестровка, доп. параметры write_midi). Стыки через удержание
+    тоники: на полотне первый аккорд каждой следующей части стоит в том же расположении, что последний
+    аккорд предыдущей, и четыре голоса тянутся через стык одной нотой."""
+    canvas, first = [], None
+    for pt in parts:
+        q = build_harmony_canvas(pt, first)
+        canvas.append(q)
+        first = q.voicings[-1]
+    out = []
+    for key, layer, o, kw in (("harmony", canvas, CANVAS_ORCH, {"chords": True}),
+                              ("melody", [build_melody_layer(pt) for pt in parts], orch, {}),
+                              ("build", parts, orch, {})):
+        held, report = apply_pivot_holds(layer)
+        out.append((key, held, o, dict(kw, pivots=report)))
+    return out
 
 
 def write_suites(out, parts, orch):
     for key, layer, o, kw in suite_layers(parts, orch):
-        write_midi(out / SUITE_FILES[key], layer, o, gap=0.0, keys=True, **kw)
-        print(f"{SUITE_FILES[key]}: {sum(pt.length for pt in parts):.0f} c")
+        rep_ = kw.pop("pivots")
+        write_midi(out / SUITE_FILES[key], layer, o, gap=0.0, keys=True, pivots=True, **kw)
+        print(f"{SUITE_FILES[key]}: {sum(pt.length for pt in layer):.0f} c, удержаний на стыках "
+              + ", ".join(f"{n - 1}-{n}: {len(h)}" for n, h in rep_))
 
 
 def main():

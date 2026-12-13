@@ -9,8 +9,10 @@
 3. Нет пересечений нот одной высоты на одном канале, канал 9 не занят, К1: унисон C#5 на пятой ноте.
 4. CC11 Expression на каждой дорожке, плавность дуг; программа 0 только в режиме DRAFT_PIANO.
 5. Три сборки всех шести частей без искусственных пауз (0_garmoniya_polotno.mid, 0_melodiya_vse_chasti.mid,
-   0_sborka_dlya_orkestrovki.mid): маркеры частей стоят ровно на сумме длин предыдущих частей (стык
-   конец-начало без зазора), ключевые знаки, темп и размер каждой части на её начале, нота в ноту
+   0_sborka_dlya_orkestrovki.mid): маркеры частей стоят ровно на конце H(t) предыдущей части (стык
+   через удержание тоники, без хвоста и зазора), на каждом стыке маркер удержания, удержанные ноты
+   тоники предыдущей части звучат через стык без переартикуляции до конца первого аккорда (IV) следующей,
+   на полотне через стык тянутся все четыре голоса и на стыке нет новых атак, ключевые знаки, темп и размер каждой части на её начале, нота в ноту
    совпадение со своим слоем модели (полотно H(t), мелодический слой, все голоса модели), в полотне
    бас аккорда в басу и все звуки аккорда, в мелодии нет нот аккомпанемента, баса, пунктов и колокольчика.
 Код возврата 1, если есть хотя бы одна ошибка.
@@ -113,6 +115,21 @@ def notes_by_track(path):
     return out
 
 
+def intervals_by_track(path):
+    """{имя дорожки: [(тик атаки, тик снятия, высота)]}."""
+    out = {}
+    for tr in parse(path)[1:]:
+        act, lst = {}, []
+        for t, st, a in sorted(tr["ev"], key=lambda e: (e[0], 0 if (e[1] & 0xF0 == 0x80 or (e[1] & 0xF0 == 0x90 and e[2][1] == 0)) else 1)):
+            k = st & 0xF0
+            if k == 0x90 and a[1] > 0:
+                act[a[0]] = t
+            elif (k == 0x80 or (k == 0x90 and a[1] == 0)) and a[0] in act:
+                lst.append((act.pop(a[0]), t, a[0]))
+        out[tr["name"]] = sorted(lst)
+    return out
+
+
 def expected_notes(parts, orch):
     out, off = {}, 0.0
     for pt in parts:
@@ -127,10 +144,8 @@ def suite_checks(folder, prog0, orch, parts, label):
     """Пункт 5: три сборки без искусственных пауз."""
     layers = {key: (layer, o, kw) for key, layer, o, kw in g.suite_layers(parts, orch)}
     titles = [pt.title for pt in parts]
-    starts, acc = [], 0.0
-    for pt in parts:
-        starts.append(int(round(acc * g.TPQ)))
-        acc += pt.length
+    starts = [int(round(x * g.TPQ)) for x in g.seam_offsets(parts)]
+    pivots = [g.pivot_label(a, b) for a, b in zip(parts, parts[1:])]
     total_overlaps = 0
     for key, fname in g.SUITE_FILES.items():
         lab = f"{label}/{fname}"
@@ -140,7 +155,7 @@ def suite_checks(folder, prog0, orch, parts, label):
             continue
         stats, ov = midi_stats(path, prog0 if key != "harmony" else True, lab)
         total_overlaps += ov
-        layer, o, _kw = layers[key]
+        layer, o, kw_ = layers[key]
         # нота в ноту со своим слоем, части встык (gap 0)
         want, off = {}, 0.0
         for pt in layer:
@@ -161,6 +176,31 @@ def suite_checks(folder, prog0, orch, parts, label):
         check([m for _t, m in pm] == titles, f"{lab}: маркеры частей {[m for _t, m in pm]}")
         gaps = [(m, t, s_) for (t, m), s_ in zip(pm, starts) if t != s_]
         check(not gaps and len(pm) == 6, f"{lab}: стыки частей с зазором или сдвигом {gaps}")
+        pv = [(t, m) for t, m in marks if m.startswith("Удержание")]
+        check(pv == list(zip(starts[1:], pivots)), f"{lab}: маркеры удержания {pv}")
+        # удержание тоники на стыках
+        iv = intervals_by_track(path)
+        held_ok, held_n = 0, 0
+        for (n, held), st_, a, b in zip(kw_["pivots"], starts[1:], parts, parts[1:]):
+            first = b.harmony.chords[0]
+            check(first.roman == "IV" and first.root == a.harmony.tonic, f"{lab}: часть {n} не с IV = тоники {a.key}")
+            if key != "melody":
+                check(any(e > 0 for _k, _x, _s, e in held), f"{lab}: на стыке {n - 1}-{n} ничего не удержано")
+            for k, x, _s0, e in held:
+                if e <= 0:
+                    continue
+                held_n += 1
+                want_off = st_ + int(round(e * g.TPQ)) - 4
+                ok = any(on < st_ and abs(off - want_off) <= 2 and px == x for on, off, px in iv.get(o[k][2], []))
+                check(ok, f"{lab}: стык {n - 1}-{n}: {o[k][2]} {x} не тянется через стык")
+                held_ok += ok
+            # через стык звучат только звуки тоники предыдущей части (= IV следующей)
+            snd = {px % 12 for lst in iv.values() for on, off, px in lst if on < st_ < off}
+            check(snd <= set(first.tones), f"{lab}: на стыке {n - 1}-{n} звучит не тоника: {sorted(snd)}")
+            if key == "harmony":
+                attacks = [px for lst in iv.values() for on, _off, px in lst if on == st_]
+                check(not attacks and len([1 for lst in iv.values() for on, off, px in lst if on < st_ < off]) == 4,
+                      f"{lab}: стык {n - 1}-{n}: полотно не держит четыре голоса или переартикулирует {attacks}")
         keys = [(t, struct.unpack(">bB", d)[0]) for t, ty, d in head if ty == 0x59]
         check(keys == [(s_, g.KEY_SF[pt.key]) for s_, pt in zip(starts, parts)], f"{lab}: ключевые знаки {keys}")
         tempi = [t for t, ty, d in head if ty == 0x51]
@@ -170,35 +210,29 @@ def suite_checks(folder, prog0, orch, parts, label):
         ntracks = len(allt) - 1
         if key == "harmony":
             check(ntracks == 4, f"{lab}: дорожек {ntracks}, ожидалось 4")
-            chord_marks = [(t, m) for t, m in marks if m not in titles]
+            chord_marks = [(t, m) for t, m in marks if m not in titles and not m.startswith("Удержание")]
             nch = sum(len(pt.harmony.chords) for pt in parts)
             check(len(chord_marks) == nch, f"{lab}: маркеров аккордов {len(chord_marks)}, в H(t) {nch}")
-            notes = {}
-            for tr in allt[1:]:
-                for t, st, a in tr["ev"]:
-                    if st & 0xF0 == 0x90 and a[1] > 0:
-                        notes.setdefault(t, []).append(a[0])
-            bad_ch, off = 0, 0.0
-            for pt in parts:
+            # звучащие на начале каждого аккорда ноты (первый аккорд частей 2..6 удержан с прошлой части)
+            bad_ch = 0
+            for pt, off in zip(parts, g.seam_offsets(parts)):
                 for ch in pt.harmony.chords:
                     t = int(round((off + ch.start) * g.TPQ))
-                    v = sorted(notes.get(t, []))
+                    v = sorted(px for lst in iv.values() for on, of_, px in lst if on <= t < of_)
                     if len(v) != 4 or v[0] % 12 != ch.bass or {x % 12 for x in v} != set(ch.tones):
                         bad_ch += 1
-                off += pt.length
             check(bad_ch == 0, f"{lab}: аккордов полотна не по H(t): {bad_ch}")
         if key == "melody":
             mel = sum(len(v) for v in want.values())
             allnotes = sum(len(pt.ev[k]) for pt in parts for k in pt.ev)
             print(f"{lab}: нот мелодического слоя {mel} из {allnotes} нот модели")
             # в мелодии нет нот, которые в модели не мелодия: сравнить с ролями
-            nonmel, off = set(), 0.0
-            for pt in parts:
+            nonmel = set()
+            for pt, off in zip(parts, g.seam_offsets(parts)):
                 for k in pt.ev:
                     for s_, _d, x, _v, lid in pt.ev[k]:
                         if pt.roles.get(lid) != "melody":
                             nonmel.add((orch[k][2], int(round((off + s_) * g.TPQ)), x))
-                off += pt.length
             leaked = [(n, t, x) for n, lst in got.items() for t, x, _v in lst if (n, t, x) in nonmel]
             check(not leaked, f"{lab}: в мелодии ноты не мелодического слоя {leaked[:5]}")
         if key == "build":
@@ -206,6 +240,7 @@ def suite_checks(folder, prog0, orch, parts, label):
             check(set(got) == model_tracks, f"{lab}: дорожки {sorted(got)} вместо {sorted(model_tracks)}")
         print(f"{lab}: дорожек {ntracks}, нот {sum(c for _n, c, _s in stats)}, начала частей "
               f"{[t / g.TPQ for t, _m in pm]} долей, стыков с зазором {len(gaps)}, "
+              f"удержанных через стык нот {held_ok} из {held_n}, "
               f"дорожек слоя совпало нота в ноту {len(names) - len(bad)} из {len(names)}")
     return total_overlaps
 
