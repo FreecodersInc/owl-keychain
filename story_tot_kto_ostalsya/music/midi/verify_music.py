@@ -218,7 +218,7 @@ def main():
     print("Гармоническая функция времени H(t), пять областей:")
     total_err = 0
     for n, pt in enumerate(parts, 1):
-        rep = vh.check_part(pt, n, parts[n - 2] if n > 1 else None)
+        rep = vh.check_part(pt, n, parts[n - 2] if n > 1 else None, parts)
         e = sum(len(v) for v in rep.errors.values())
         total_err += e
         stats = "; ".join(f"{a}: " + ", ".join(f"{k} {c}" for k, c in rep.stats[a].items()) for a in "абвгд"

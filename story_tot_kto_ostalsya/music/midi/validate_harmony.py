@@ -14,7 +14,9 @@
   (г) разрешение вводных тонов (на полутон вверх в цель) и септим (шагом вниз в звук следующего аккорда);
   (д) целостность формы: H(t) без дыр от 0, конец на тактовой черте, ступени согласованы с буквенными
       обозначениями, каденции на своих местах и своего типа, тоника в конце, шарнир IV между частями,
-      все ноты внутри H(t), темы на месте нота в ноту, план первой части ровно по Леониду.
+      все ноты внутри H(t), темы на месте нота в ноту, план первой части ровно по Леониду; форма пятой части
+      (сообщение 7374): начало без изменений, вариация Памяти первой части возвращается ступень в ступень на
+      другом полотне, пятая часть самая длинная и несёт кульминацию сюиты, каденции продолжения по плану.
 Голоса берутся из модели после санитайзера, которая нота в ноту совпадает с MIDI (проверяет verify_music.py).
 """
 import harmony as H
@@ -44,7 +46,121 @@ MATERIAL = {
         ("Память B", "A4 F#5 E5 C#5 B4 A4"), ("Вопрос C", "C#5 D5 C#5 A4 B4")],
 }
 
+# Пятая часть (сообщение 7374): самое значимое событие сюиты. Начало (такты 1-19) не растянуто и не изменено,
+# продолжение возвращает орнаментальную вариацию Памяти из второго периода первой части на другом полотне.
+PART5_OPENING = [("G", "IV", 4), ("D", "I", 4), ("Em", "ii", 4), ("D", "I", 4), ("Em7", "ii7", 4), ("D", "I", 2),
+                 ("Em", "ii", 4), ("D", "I", 14), ("Em7/D", "ii42", 4), ("F#m/C#", "iii64", 2), ("C#dim", "vii°", 2),
+                 ("Em/B", "ii64", 2), ("Bm", "vi", 2), ("F#m/A", "iii6", 4), ("D", "I", 1), ("Em/G", "ii6", 1),
+                 ("G", "IV", 1), ("C#m7b5/E", "viiø65", 1), ("D/A", "I64", 2), ("A7", "V7", 2), ("D", "I", 12)]
+PART5_BARS = (36, 48)
+PART5_MAX_SECONDS = 240.0  # темп 60: доля = секунда; часть целиком одним голосовым сообщением
+PART1_MEMORY_VARIATION = "Память B, вариация и подъём"  # фраза второго периода первой части (коммит ca96f54)
+PART5_CADENCES = ["HC", "DC", "AC", "PAC"]  # каденции продолжения по порядку
+
 LETTER = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+MAJOR = (0, 2, 4, 5, 7, 9, 11)
+
+
+def degree(x, tonic):
+    """Диатоническая ступень (сквозной счёт от тоники) или None, если звук не из мажора."""
+    o, r = divmod(x - tonic, 12)
+    return o * 7 + MAJOR.index(r) if r in MAJOR else None
+
+
+def check_part5(rep, pt, suite):
+    """Форма пятой части: начало без изменений, возвращение вариации Памяти из первой части на
+    другом гармоническом полотне, самая длинная часть сюиты, кульминация сюиты, каденции продолжения."""
+    tl = pt.harmony
+    opening_end = sum(b for _s, _r, b in PART5_OPENING)
+    got = [(c.symbol, c.roman, c.dur) for c in tl.chords if c.start < opening_end - EPS]
+    if got != PART5_OPENING:
+        rep.err("д", f"начало пятой части изменено: {got}")
+    else:
+        rep.count("д", "тактов начала без изменений", int(opening_end // 4))
+    bars = tl.end / 4.0
+    if not (PART5_BARS[0] <= bars <= PART5_BARS[1]):
+        rep.err("д", f"пятая часть {bars:g} тактов, нужно {PART5_BARS[0]}-{PART5_BARS[1]}")
+    else:
+        rep.count("д", "тактов пятой части", int(bars))
+    if pt.length > PART5_MAX_SECONDS + EPS:
+        rep.err("д", f"пятая часть {pt.length:g} c, больше {PART5_MAX_SECONDS:g} c")
+    others = [q for q in suite if q is not pt]
+    if any(q.harmony.end >= tl.end - EPS for q in others):
+        rep.err("д", "пятая часть не самая длинная часть сюиты: "
+                     + ", ".join(f"{q.title} {q.harmony.end / 4:g}" for q in others))
+    else:
+        rep.count("д", "самая длинная часть сюиты, тактов", int(bars))
+    # возвращение: вариация Памяти первой части ступень в ступень, тот же ритм и то же место в такте
+    p1 = suite[0]
+    src = [ph for ph in p1.phrases if ph["name"] == PART1_MEMORY_VARIATION]
+    if not src:
+        rep.err("д", f"в первой части нет фразы «{PART1_MEMORY_VARIATION}»")
+        return
+    ph = src[0]
+    on1, t = [], ph["start"]
+    for d in ph["durs"]:
+        on1.append(t)
+        t += d
+    deg1 = [degree(x, p1.harmony.tonic) for x in ph["pitches"]]
+    lines = model_lines(pt)
+    found = None
+    for lid, ns in lines.items():
+        for i in range(len(ns) - len(deg1) + 1):
+            seg = ns[i:i + len(deg1)]
+            if seg[0][0] < opening_end - 4 - EPS:
+                continue
+            d5 = [degree(x, tl.tonic) for _s, _d, x in seg]
+            if None in d5 or None in deg1:
+                continue
+            if [a - d5[0] for a in d5] != [a - deg1[0] for a in deg1] or d5[0] % 7 != deg1[0] % 7:
+                continue
+            if [round(s - seg[0][0], 3) for s, _d, _x in seg] != [round(x - on1[0], 3) for x in on1]:
+                continue
+            if abs(seg[0][0] % 4.0 - on1[0] % 4.0) > EPS:
+                continue
+            found = (lid, seg)
+            break
+        if found:
+            break
+    if not found:
+        rep.err("д", "в продолжении пятой части нет вариации Памяти из первой части (ступени, ритм, место в такте)")
+        return
+    rep.count("д", "вариация Памяти из первой части вернулась, звуков", len(deg1))
+    lid, seg = found
+    # другое гармоническое полотно: после затакта ни один звук не стоит на той же ступени аккорда, что в первой части
+    same, cmp = [], 0
+    for (s5, _d, _x), s1 in list(zip(seg, on1))[1:]:
+        c1, c5 = p1.harmony.at(s1), tl.at(s5)
+        cmp += 1
+        r1 = ((c1.root - c1.tonic) % 12, H.TRIAD[c1.quality], c1.label)
+        r5 = ((c5.root - c5.tonic) % 12, H.TRIAD[c5.quality], c5.label)
+        if r1[0] == r5[0] or r1[2] == r5[2]:
+            same.append(f"{where(s5)} {c5.symbol} ({c5.label}) как {c1.symbol} ({c1.label})")
+    seq1 = [c.label for c in p1.harmony.over(on1[1], on1[-1] + ph["durs"][-1])]
+    seq5 = [c.label for c in tl.over(seg[1][0], seg[-1][0] + seg[-1][1])]
+    if same or seq1 == seq5:
+        rep.err("д", f"вариация Памяти на том же полотне, что в первой части: {same or seq5}")
+    else:
+        rep.count("д", "звуков вариации на другом полотне", cmp)
+        rep.count("д", "аккордов нового полотна под вариацией", len(seq5))
+    # кульминация сюиты: самый высокий и самый громкий мелодический звук сюиты в продолжении пятой части
+    def mel(q, after=0.0):
+        return [(x, v) for tr in q.ev.values() for s, _d, x, v, l in tr
+                if q.roles.get(l) == "melody" and s >= after - EPS]
+    top5 = max(mel(pt, opening_end - 1))
+    top_other = max(max(mel(q)) for q in others)
+    vel5 = max(v for _x, v in mel(pt, opening_end - 1))
+    vel_other = max(v for q in others for _x, v in mel(q))
+    if top5[0] <= top_other[0] or vel5 <= vel_other:
+        rep.err("д", f"кульминация сюиты не в пятой части: вершина {top5[0]} против {top_other[0]}, "
+                     f"сила {vel5} против {vel_other}")
+    else:
+        rep.count("д", "вершина сюиты (MIDI)", top5[0])
+    cads = [c.cadence for c in tl.chords if c.start >= opening_end - EPS and c.cadence]
+    if cads != PART5_CADENCES:
+        rep.err("д", f"каденции продолжения пятой части {cads}, нужно {PART5_CADENCES}")
+    else:
+        rep.count("д", "каденций продолжения по плану", len(cads))
 
 
 def pitch(name):
@@ -110,7 +226,7 @@ def sounding(ev, t):
     return cur
 
 
-def check_part(pt, n, prev_pt=None):
+def check_part(pt, n, prev_pt=None, suite=None):
     rep = Report(pt.title)
     tl = pt.harmony
     lines = model_lines(pt)
@@ -175,6 +291,11 @@ def check_part(pt, n, prev_pt=None):
             rep.err("д", f"период 2 повторяет период 1 ({same} из {len(m2)} мелодических звуков на тех же местах)")
         else:
             rep.count("д", "мелодических звуков периода 2 новых", len(m2) - same)
+    if n == 5:
+        if suite is None:
+            rep.err("д", "форма пятой части проверяется только вместе со всей сюитой")
+        else:
+            check_part5(rep, pt, suite)
     for c in tl.chords:
         if not c.cadence:
             continue
