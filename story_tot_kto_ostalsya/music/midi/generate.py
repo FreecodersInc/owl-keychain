@@ -17,7 +17,8 @@ ORCHESTRATION_DRAFT_PIANO) только отображает логически�
 одной высоты (предыдущая обрезается перед следующей), в конце записи стоит жёсткая проверка.
 Запуск: python3 generate.py (черновик, все голоса программой 0 GM; кроме 0_sborka_dlya_orkestrovki.mid,
 она всегда в полной оркестровке: программы GM, посадка оркестра CC10, балансы CC7 и CC91 из таблицы
-SEATING), python3 generate.py --full (все файлы в той же оркестровке, пишет в подпапку full/),
+SEATING), python3 generate.py --full (все файлы в той же оркестровке, пишет в подпапку full/), камерная версия
+0_kamernyi_ansambl.mid пишется тем же запуском по таблице CHAMBER_SEATING,
 таблицы семейств: python3 generate.py --families
 """
 import math
@@ -97,6 +98,42 @@ assert len({c for c, *_r in ORCHESTRATION_FULL.values()}) == len(ORCHESTRATION_F
 assert all(0 <= c <= 15 and c != 9 for c, *_r in ORCHESTRATION_FULL.values())
 assert all(r[1] in GROUPS for r in SEATING) and [GROUPS.index(r[1]) for r in SEATING] == sorted(GROUPS.index(r[1]) for r in SEATING)
 assert all(0 <= x <= 127 for r in SEATING for x in r[5:])
+
+# Камерная версия (сообщение Леонида 7397): необарочный камерный ансамбль внутри электроакустического
+# пространства. Струнный квартет, кларнет in A, рояль, челеста и электроника. Вторая таблица посадки той же
+# формы, что SEATING, и те же ноты сборки для оркестровки: ни одного голоса модели не отброшено, у каждого
+# голоса свой канал. Голоса, которых в составе нет, отданы составу: бас (контрабас в оркестре) становится
+# левой рукой рояля, continuo по-барочному, колокольчик уходит в электронику как сэмпл колокола. Посадка
+# узкая и близкая, как у камерного ансамбля на сцене малого зала: акустика в середине панорамы (от 36 до 92)
+# и почти сухая (реверберация 28-40), а электроника вокруг неё по всей ширине (от 0 до 127) и глубоко в
+# пространстве (реверберация 100-120), тише акустики, чтобы ансамбль звучал внутри неё, а не под ней.
+CHAMBER_GROUPS = ("Кларнет", "Клавишные", "Электроника", "Струнный квартет")
+CHAMBER_SEATING = (
+    # голос, группа,            подпись,                                  канал, GM, pan, vol, rev
+    ("cl",    "Кларнет",          "Кларнет in A: Вопрос C",                  6,  71,  70,  94,  34),
+    ("pf",    "Клавишные",        "Рояль",                                   1,   0,  58,  92,  30),
+    ("pfR",   "Клавишные",        "Рояль: R(A)",                             2,   0,  58,  86,  30),
+    ("cb",    "Клавишные",        "Рояль: бас continuo",                    10,   0,  58,  88,  30),
+    ("cel",   "Клавишные",        "Челеста: R(A)",                           7,   8,  46,  76,  40),
+    ("bell",  "Электроника",      "Электроника: колокол (сэмпл)",            8,  14,  64,  62, 118),
+    ("hum",   "Электроника",      "Электроника: синусовый гул",             11,  89,  64,  64, 110),
+    ("glass", "Электроника",      "Электроника: стеклянный пэд",            12,  92,  24,  62, 112),
+    ("echo",  "Электроника",      "Электроника: эхо T(R(A))",               13,  98, 104,  62, 120),
+    ("ph1",   "Электроника",      "Электроника: фаза 1",                    14,  98,   0,  68, 100),
+    ("ph2",   "Электроника",      "Электроника: фаза 2",                    15,  98, 127,  68, 100),
+    ("vn1",   "Струнный квартет", "Скрипка I",                               4,  40,  36, 100,  28),
+    ("vn2",   "Струнный квартет", "Скрипка II",                              5,  40,  50,  96,  28),
+    ("va",    "Струнный квартет", "Альт: Память B",                          3,  41,  78,  98,  30),
+    ("vc",    "Струнный квартет", "Виолончель: Личность A",                  0,  42,  92, 104,  32),
+)
+CHAMBER_FILE = "0_kamernyi_ansambl.mid"
+ORCHESTRATION_CHAMBER = {v: (ch, prog, seat_name(grp, label), pan, vol, rev)
+                         for v, grp, label, ch, prog, pan, vol, rev in CHAMBER_SEATING}
+CHAMBER_GROUP = {v: grp for v, grp, *_r in CHAMBER_SEATING}
+assert set(ORCHESTRATION_CHAMBER) == set(ORCHESTRATION_FULL)
+assert all(ORCHESTRATION_CHAMBER[v][0] == ORCHESTRATION_FULL[v][0] for v in ORCHESTRATION_FULL)
+assert [CHAMBER_GROUPS.index(r[1]) for r in CHAMBER_SEATING] == sorted(CHAMBER_GROUPS.index(r[1]) for r in CHAMBER_SEATING)
+assert all(0 <= x <= 127 for r in CHAMBER_SEATING for x in r[5:])
 
 MAJOR = [0, 2, 4, 5, 7, 9, 11]
 TONIC = {"Bb": 10, "F": 5, "C": 0, "G": 7, "D": 2, "A": 9}
@@ -1104,6 +1141,17 @@ def write_suites(out, parts, orch, build_orch=None):
               + ", ".join(f"{n - 1}-{n}: {len(h)}" for n, h in rep_))
 
 
+def write_chamber(out):
+    """Камерная версия (сообщение 7397): та же сборка всех шести частей встык со стыками через удержание
+    тоники, что 0_sborka_dlya_orkestrovki.mid, нота в ноту, но по таблице CHAMBER_SEATING."""
+    parts = [build_movement_model(n) for n in range(1, 7)]
+    layer, kw = next((ly, kw) for key, ly, _o, kw in suite_layers(parts, ORCHESTRATION_CHAMBER, ORCHESTRATION_CHAMBER)
+                     if key == "build")
+    write_midi(out / CHAMBER_FILE, layer, ORCHESTRATION_CHAMBER, gap=0.0, keys=True, pivots=True)
+    print(f"{CHAMBER_FILE}: {sum(pt.length for pt in layer):.0f} c, удержаний на стыках "
+          + ", ".join(f"{n - 1}-{n}: {len(h)}" for n, h in kw["pivots"]))
+
+
 def main():
     if "--harmony" in sys.argv:
         for n in range(1, 7):
@@ -1133,6 +1181,7 @@ def main():
     write_midi(out / "0_syuita_celikom.mid", parts, orch)
     print(f"0_syuita_celikom.mid: {total + 2 * len(parts):.0f} c")
     write_suites(out, parts, orch, ORCHESTRATION_FULL)
+    write_chamber(out)
 
 
 if __name__ == "__main__":

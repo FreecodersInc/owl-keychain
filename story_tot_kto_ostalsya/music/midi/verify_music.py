@@ -23,6 +23,10 @@
    проверена по сцене консерватории (скрипки I слева, II левее центра, альты правее центра, виолончели
    справа, контрабасы справа сзади, дерево по центру; струнные полнее дерева, колокольчик и челеста тише,
    задние ряды глубже по реверберации; таблица в README.md равна SEATING). В черновых файлах панорамы, CC7 и CC91 нет.
+7. Камерная версия 0_kamernyi_ansambl.mid (таблица CHAMBER_SEATING): те же голоса и каналы, что в SEATING,
+   ноты дорожка в дорожку равны сборке для оркестровки, в начале каждой дорожки программа, CC10, CC7, CC91
+   и CC11 из таблицы, группы в порядке партитуры, акустика узко в середине и почти сухая, электроника
+   шире и глубже акустики и тише неё, бас continuo у рояля, таблица в README.md равна CHAMBER_SEATING.
 Код возврата 1, если есть хотя бы одна ошибка.
 """
 import re
@@ -322,6 +326,58 @@ def suite_checks(folder, prog0, orch, parts, label, build_orch):
     return total_overlaps
 
 
+def chamber_checks(folder):
+    """Пункт 7: камерная версия."""
+    C = {r[0]: dict(group=r[1], ch=r[3], prog=r[4], pan=r[5], vol=r[6], rev=r[7]) for r in g.CHAMBER_SEATING}
+    check(set(C) == set(g.MODEL_VOICES) and len(C) == len(g.CHAMBER_SEATING), "камерная посадка: голоса не совпали с моделью")
+    check(all(C[k]["ch"] == g.ORCHESTRATION_FULL[k][0] for k in C), "камерная посадка: каналы не равны SEATING")
+    ac = ("cl", "pf", "pfR", "cb", "cel", "vn1", "vn2", "va", "vc")
+    el = ("bell", "hum", "glass", "echo", "ph1", "ph2")
+    check(all(32 <= C[k]["pan"] <= 96 for k in ac), "камерная посадка: акустика не в середине панорамы")
+    check(C["vn1"]["pan"] < C["vn2"]["pan"] < 64 < C["va"]["pan"] < C["vc"]["pan"], "квартет не слева направо")
+    check(C["ph1"]["pan"] <= 8 and C["ph2"]["pan"] >= 119, "фазы электроники не по краям")
+    check(max(C[k]["rev"] for k in ac) < min(C[k]["rev"] for k in el), "электроника не глубже акустики")
+    check(max(C[k]["vol"] for k in el) < min(C[k]["vol"] for k in ("cl", "vn1", "vn2", "va", "vc")), "электроника не тише акустики")
+    check(C["cb"]["prog"] == 0 and C["cb"]["group"] == "Клавишные", "бас не у рояля")
+    readme = (HERE / "README.md").read_text(encoding="utf-8")
+    for vo, grp, label, ch, prog, pn, vl, rv in g.CHAMBER_SEATING:
+        row = re.compile(rf"^\| {re.escape(grp)} \| {re.escape(label)} \| {prog} [^|]+ \| {ch} \| {pn} \| {vl} \| {rv} \|$", re.M)
+        check(bool(row.search(readme)), f"README.md: строка камерной посадки {vo} не равна CHAMBER_SEATING")
+    path = folder / g.CHAMBER_FILE
+    check(path.exists(), f"{g.CHAMBER_FILE}: файла нет")
+    if not path.exists():
+        return
+    tracks = parse(path)[1:]
+    by_name = {g.ORCHESTRATION_CHAMBER[k][2]: k for k in g.ORCHESTRATION_CHAMBER}
+    gidx = []
+    for tr in tracks:
+        k = by_name.get(tr["name"])
+        check(k is not None, f"{g.CHAMBER_FILE}: дорожка {tr['name']} не из таблицы")
+        if k is None:
+            continue
+        ch, prog, _n, pan, vol, rev = g.ORCHESTRATION_CHAMBER[k]
+        gidx.append(g.CHAMBER_GROUPS.index(g.CHAMBER_GROUP[k]))
+        check({e[1] & 0x0F for e in tr["ev"]} == {ch}, f"{g.CHAMBER_FILE}: {tr['name']}: канал не {ch}")
+        pc = [(t, a[0]) for t, st, a in tr["ev"] if st & 0xF0 == 0xC0]
+        check(pc == [(0, prog)], f"{g.CHAMBER_FILE}: {tr['name']}: программа {pc}")
+        for cc, want in ((10, pan), (7, vol), (91, rev)):
+            got = [(t, a[1]) for t, st, a in tr["ev"] if st & 0xF0 == 0xB0 and a[0] == cc]
+            check(got == [(0, want)], f"{g.CHAMBER_FILE}: {tr['name']}: CC{cc} {got}")
+        cc11 = [t for t, st, a in tr["ev"] if st & 0xF0 == 0xB0 and a[0] == 11]
+        check(bool(cc11) and cc11[0] == 0, f"{g.CHAMBER_FILE}: {tr['name']}: нет CC11 в начале")
+    check(gidx == sorted(gidx), f"{g.CHAMBER_FILE}: дорожки не по группам")
+    orch_notes = notes_by_track(folder / g.SUITE_FILES["build"])
+    cham = notes_by_track(path)
+    same = 0
+    for k in g.ORCHESTRATION_CHAMBER:
+        a, b = orch_notes.get(g.ORCHESTRATION_FULL[k][2], []), cham.get(g.ORCHESTRATION_CHAMBER[k][2], [])
+        check(a == b, f"{g.CHAMBER_FILE}: голос {k}: нот {len(b)}, в сборке для оркестровки {len(a)}")
+        same += a == b
+    total = sum(len(x) for x in cham.values())
+    print(f"Камерная версия {g.CHAMBER_FILE}: дорожек {len(tracks)}, нот {total}, "
+          f"голосов нота в ноту со сборкой для оркестровки {same} из {len(g.ORCHESTRATION_CHAMBER)}")
+
+
 def main():
     parts = [g.build_movement_model(n) for n in range(1, 7)]
     for pt in parts:
@@ -379,6 +435,7 @@ def main():
         print(f"{label}: дорожек, совпавших с моделью нота в ноту: {equal}")
         total_overlaps += suite_checks(folder, prog0, orch, parts, label, g.ORCHESTRATION_FULL)
     print(f"Пересечений одной высоты на канале во всех файлах (оба режима): {total_overlaps}")
+    chamber_checks(HERE)
     # К1: унисон C#5 на пятой ноте виолончели и R(A)
     p6 = parts[5]
     lines6 = [n for v in p6.ev.values() for n in v]
