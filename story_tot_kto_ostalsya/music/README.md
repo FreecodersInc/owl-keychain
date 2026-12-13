@@ -9,7 +9,7 @@
 5. [04_tembrovaya_baza.md](04_tembrovaya_baza.md): состав, акустика и электроника, кто чем звучит
 6. [05_dramaturgiya_po_glavam.md](05_dramaturgiya_po_glavam.md): шесть частей, восемнадцать кадров раскадровки, четыре эмоциональные линии
 7. [06_kontrapunkt.md](06_kontrapunkt.md): центральная задача, обратимый контрапункт с таблицами вертикалей, задержаниями и проверкой
-8. [07_garmonicheskaya_kanva.md](07_garmonicheskaya_kanva.md): самостоятельное гармоническое полотно сюиты, такт за тактом по частям
+8. [07_garmonicheskaya_kanva.md](07_garmonicheskaya_kanva.md): самостоятельное гармоническое полотно сюиты, гармоническая функция времени H(t), такт за тактом по частям
 9. [08_melodicheskoe_razvitie.md](08_melodicheskoe_razvitie.md): семейства производных фраз из каждого зерна, кульминация пятой части на Сирени, CC11 и артикуляция
 10. [midi/](midi/README.md): MIDI черновики шести частей и всей сюиты по этому ТЗ
 
