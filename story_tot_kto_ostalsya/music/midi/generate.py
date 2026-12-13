@@ -71,6 +71,7 @@ assert all(0 <= c <= 15 and c != 9 for c, _p, _n in ORCHESTRATION_FULL.values())
 
 MAJOR = [0, 2, 4, 5, 7, 9, 11]
 TONIC = {"Bb": 10, "F": 5, "C": 0, "G": 7, "D": 2, "A": 9}
+KEY_SF = {"Bb": -2, "F": -1, "C": 0, "G": 1, "D": 2, "A": 3}  # ключевых знаков в тональности части
 
 
 def deg(x, tonic):
@@ -399,15 +400,24 @@ def assert_no_overlap(tracks_events, label):
                 active[data[1]] = 0
 
 
-def write_midi(path, parts, orch):
+def write_midi(path, parts, orch, gap=2.0, keys=False, chords=False):
     tracks = []
     head = [(0, 0, meta(0x03, "Тот, кто остался".encode("utf-8"))),
             (0, 0, meta(0x51, struct.pack(">I", 1000000)[1:])),
             (0, 0, meta(0x58, bytes([4, 2, 24, 8])))]
     off = 0.0
     for pt in parts:
-        head.append((int(off * TPQ), 1, meta(0x06, pt.title.encode("utf-8"))))
-        off += pt.length + 2.0
+        tick = int(round(off * TPQ))
+        head.append((tick, 1, meta(0x06, pt.title.encode("utf-8"))))
+        if keys:  # ключевые знаки, темп и размер каждой части на её начале (сборки без пауз)
+            head.append((tick, 0, meta(0x59, struct.pack(">bB", KEY_SF[pt.key], 0))))
+            head.append((tick, 0, meta(0x51, struct.pack(">I", 1000000)[1:])))
+            head.append((tick, 0, meta(0x58, bytes([4, 2, 24, 8]))))
+        if chords:  # аккорды H(t) маркерами
+            for c in pt.harmony.chords:
+                head.append((int(round((off + c.start) * TPQ)), 2,
+                             meta(0x06, f"{c.symbol} {c.label}".encode("utf-8"))))
+        off += pt.length + gap
     tracks.append(track_chunk(head))
     for pt in parts:
         sanitize_model(pt)
@@ -423,7 +433,7 @@ def write_midi(path, parts, orch):
                 else:
                     pt.cc[k].append((s0, s0 + d0, "auto"))
                 spans = sorted(pt.cc[k])
-    used = [k for k in MODEL_VOICES if any(pt.ev[k] for pt in parts)]
+    used = [k for k in orch if any(pt.ev.get(k) for pt in parts)]
     note_events = {}
     for k in used:
         ch, prog, name = orch[k]
@@ -439,7 +449,7 @@ def write_midi(path, parts, orch):
                 ev.append((a, 3, bytes([0x90 | ch, x, v])))
                 ev.append((b, 2, bytes([0x80 | ch, x, 0])))
                 n_model += 1
-            off += pt.length + 2.0
+            off += pt.length + gap
         for tick, val in cc11_events(arcs):
             ev.append((tick, 1, bytes([0xB0 | ch, 11, val])))
         n_out = sum(1 for e in ev if e[2][0] & 0xF0 == 0x90)
@@ -770,6 +780,131 @@ def build_movement_model(n):
     return (part1, part2, part3, part4, part5, part6)[n - 1]()
 
 
+# ---------------------------------------------------------------------------------------------
+# Сборки всех шести частей без искусственных пауз (сообщение Леонида 7368): гармоническое полотно,
+# мелодический слой и полная сборка для оркестровки. Часть k+1 начинается ровно там, где кончается
+# часть k (смещение = сумма длин предыдущих частей), без двух долей паузы, которые стоят в
+# 0_syuita_celikom.mid. Собственные окончания частей (хвост после последнего аккорда H(t)) сохраняются.
+SUITE_FILES = {
+    "harmony": "0_garmoniya_polotno.mid",
+    "melody": "0_melodiya_vse_chasti.mid",
+    "build": "0_sborka_dlya_orkestrovki.mid",
+}
+# Гармоническое полотно: четыре голоса хоральной фактуры, аккорд на каждый отрезок H(t)
+CANVAS_VOICES = ("hb", "ht", "ha", "hs")
+CANVAS_RANGES = ((31, 52), (43, 62), (50, 69), (57, 79))
+CANVAS_ORCH = {
+    "hb": (0, 0, "Гармоническое полотно: бас"),
+    "ht": (1, 0, "Гармоническое полотно: тенор"),
+    "ha": (2, 0, "Гармоническое полотно: альт"),
+    "hs": (3, 0, "Гармоническое полотно: сопрано"),
+}
+CANVAS_GAP = 0.05  # доли: переартикуляция аккорда перед сменой
+
+
+def _canvas_candidates(ch):
+    out = []
+    R = CANVAS_RANGES
+    for b in range(R[0][0], R[0][1] + 1):
+        if b % 12 != ch.bass:
+            continue
+        for t in range(max(b + 1, R[1][0]), R[1][1] + 1):
+            if t % 12 not in ch.tones:
+                continue
+            for a in range(max(t + 1, R[2][0]), R[2][1] + 1):
+                if a % 12 not in ch.tones or a - t > 12:
+                    continue
+                for s_ in range(max(a + 1, R[3][0]), R[3][1] + 1):
+                    if s_ % 12 not in ch.tones or s_ - a > 12:
+                        continue
+                    v = (b, t, a, s_)
+                    if len({x % 12 for x in v}) < len(ch.tones):
+                        continue
+                    out.append(v)
+    return out
+
+
+def _parallels(p, b):
+    bad = 0
+    for i in range(4):
+        for j in range(i + 1, 4):
+            if p[i] != b[i] and p[j] != b[j] and (b[j] - b[i]) % 12 in (0, 7) \
+                    and abs(p[j] - p[i]) % 12 == (b[j] - b[i]) % 12:
+                bad += 1
+    return bad
+
+
+def canvas_voicings(tl):
+    """Расположения H(t) части: бас аккорда в басу, все звуки аккорда, плавное голосоведение,
+    без параллельных квинт и октав, с разрешением вводного тона и септимы."""
+    prev, prev_ch, res = None, None, []
+    for ch in tl.chords:
+        cs = _canvas_candidates(ch)
+        if not cs:
+            raise ValueError(f"нет расположения полотна для {ch.describe()} в {ch.start}")
+
+        def cost(v, prev=prev, prev_ch=prev_ch):
+            c = 0.0
+            if prev is not None:
+                c += sum(abs(x - y) for x, y in zip(prev, v))
+                c += 20 * _parallels(prev, v)
+                if (prev_ch.root, prev_ch.quality) != (ch.root, ch.quality):
+                    for i in range(4):
+                        if prev_ch.leading is not None and prev[i] % 12 == prev_ch.leading \
+                                and ch.has(prev_ch.target) and v[i] - prev[i] != 1:
+                            c += 8
+                        if prev_ch.seventh is not None and prev[i] % 12 == prev_ch.seventh \
+                                and not (1 <= prev[i] - v[i] <= 2 and ch.has(v[i])):
+                            c += 8
+            c += 0.3 * sum(abs(v[i] - (CANVAS_RANGES[i][0] + CANVAS_RANGES[i][1]) / 2) for i in range(4))
+            return c
+        v = min(cs, key=cost)
+        res.append(v)
+        prev, prev_ch = v, ch
+    return res
+
+
+def build_harmony_canvas(pt):
+    """Гармоническое полотно части: на каждый отрезок H(t) один аккорд длиной в отрезок."""
+    q = Part(pt.title, pt.key, pt.harmony, tail=pt.tail)
+    q.ev = {k: [] for k in CANVAS_VOICES}
+    q.cc = {k: [] for k in CANVAS_VOICES}
+    for ch, v in zip(pt.harmony.chords, canvas_voicings(pt.harmony)):
+        for k, x in zip(CANVAS_VOICES, v):
+            q.n(k, ch.start, ch.dur - CANVAS_GAP, x, 60, line=k, role="harmony")
+    q.length = pt.length
+    return q
+
+
+def build_melody_layer(pt):
+    """Мелодический слой части: только ноты с ролью melody (темы A, B, C, R(A), T(R(A)), их
+    производные фразы, фазы и эхо); аккомпанемент, бас, органные пункты, гул, колокольчик и
+    флажолеты не входят. Длительности и сила нот как в модели."""
+    import copy
+    q = copy.deepcopy(pt)
+    sanitize_model(q)
+    for k in MODEL_VOICES:
+        q.ev[k] = [n for n in q.ev[k] if q.roles.get(n[4]) == "melody"]
+        q.cc[k] = [arc for arc in q.cc[k]
+                   if any(arc[0] - 1e-6 <= s < arc[1] for s, _d, _x, _v, _l in q.ev[k])]
+    return q
+
+
+def suite_layers(parts, orch):
+    """Три сборки: (ключ, части слоя, оркестровка, доп. параметры write_midi)."""
+    return [
+        ("harmony", [build_harmony_canvas(pt) for pt in parts], CANVAS_ORCH, {"chords": True}),
+        ("melody", [build_melody_layer(pt) for pt in parts], orch, {}),
+        ("build", parts, orch, {}),
+    ]
+
+
+def write_suites(out, parts, orch):
+    for key, layer, o, kw in suite_layers(parts, orch):
+        write_midi(out / SUITE_FILES[key], layer, o, gap=0.0, keys=True, **kw)
+        print(f"{SUITE_FILES[key]}: {sum(pt.length for pt in parts):.0f} c")
+
+
 def main():
     if "--harmony" in sys.argv:
         for n in range(1, 7):
@@ -798,6 +933,7 @@ def main():
         print(f"{f}: {pt.length:.0f} c")
     write_midi(out / "0_syuita_celikom.mid", parts, orch)
     print(f"0_syuita_celikom.mid: {total + 2 * len(parts):.0f} c")
+    write_suites(out, parts, orch)
 
 
 if __name__ == "__main__":

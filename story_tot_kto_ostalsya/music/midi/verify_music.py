@@ -5,9 +5,14 @@
    (а) мелодические фразы и H(t), (б) голосоведение всех одновременно звучащих голосов,
    (в) функция каждого диссонанса, (г) разрешение вводных тонов и септим, (д) целостность формы.
 2. Оркестровка только отображает модель: каждая нота модели (старт, высота, сила) есть в MIDI на своей
-   дорожке и лишних нот нет, в режимах DRAFT_PIANO и FULL, во всех семи файлах.
+   дорожке и лишних нот нет, в режимах DRAFT_PIANO и FULL, во всех семи файлах частей и сюиты.
 3. Нет пересечений нот одной высоты на одном канале, канал 9 не занят, К1: унисон C#5 на пятой ноте.
 4. CC11 Expression на каждой дорожке, плавность дуг; программа 0 только в режиме DRAFT_PIANO.
+5. Три сборки всех шести частей без искусственных пауз (0_garmoniya_polotno.mid, 0_melodiya_vse_chasti.mid,
+   0_sborka_dlya_orkestrovki.mid): маркеры частей стоят ровно на сумме длин предыдущих частей (стык
+   конец-начало без зазора), ключевые знаки, темп и размер каждой части на её начале, нота в ноту
+   совпадение со своим слоем модели (полотно H(t), мелодический слой, все голоса модели), в полотне
+   бас аккорда в басу и все звуки аккорда, в мелодии нет нот аккомпанемента, баса, пунктов и колокольчика.
 Код возврата 1, если есть хотя бы одна ошибка.
 """
 import struct
@@ -41,14 +46,14 @@ def rd_vlq(b, i):
             return v, i
 
 
-def parse(path):
+def parse(path, metas=False):
     b = Path(path).read_bytes()
     ntr = struct.unpack(">H", b[10:12])[0]
     i, tracks = 14, []
     for _ in range(ntr):
         ln = struct.unpack(">I", b[i + 4:i + 8])[0]
         d, i = b[i + 8:i + 8 + ln], i + 8 + ln
-        t, j, tick, run, tr = 0, 0, 0, 0, {"name": "", "ev": []}
+        t, j, tick, run, tr = 0, 0, 0, 0, {"name": "", "ev": [], "meta": []}
         while j < len(d):
             dt, j = rd_vlq(d, j)
             tick += dt
@@ -58,6 +63,7 @@ def parse(path):
                 ln2, j = rd_vlq(d, j + 2)
                 if ty == 3:
                     tr["name"] = d[j:j + ln2].decode("utf-8")
+                tr["meta"].append((tick, ty, d[j:j + ln2]))
                 j += ln2
                 continue
             if st & 0x80:
@@ -117,6 +123,93 @@ def expected_notes(parts, orch):
     return {k: sorted(v) for k, v in out.items()}
 
 
+def suite_checks(folder, prog0, orch, parts, label):
+    """Пункт 5: три сборки без искусственных пауз."""
+    layers = {key: (layer, o, kw) for key, layer, o, kw in g.suite_layers(parts, orch)}
+    titles = [pt.title for pt in parts]
+    starts, acc = [], 0.0
+    for pt in parts:
+        starts.append(int(round(acc * g.TPQ)))
+        acc += pt.length
+    total_overlaps = 0
+    for key, fname in g.SUITE_FILES.items():
+        lab = f"{label}/{fname}"
+        path = folder / fname
+        check(path.exists(), f"{lab}: файла нет")
+        if not path.exists():
+            continue
+        stats, ov = midi_stats(path, prog0 if key != "harmony" else True, lab)
+        total_overlaps += ov
+        layer, o, _kw = layers[key]
+        # нота в ноту со своим слоем, части встык (gap 0)
+        want, off = {}, 0.0
+        for pt in layer:
+            for k, notes in pt.ev.items():
+                for s_, _d, x, v, *_r in notes:
+                    want.setdefault(o[k][2], []).append((int(round((off + s_) * g.TPQ)), x, v))
+            off += pt.length
+        want = {k: sorted(v) for k, v in want.items()}
+        got = notes_by_track(path)
+        names = set(want) | set(got)
+        bad = [n for n in names if want.get(n, []) != got.get(n, [])]
+        for n in sorted(bad):
+            check(False, f"{lab}: дорожка {n}: слой {len(want.get(n, []))} нот, MIDI {len(got.get(n, []))}")
+        allt = parse(path)
+        head = allt[0]["meta"]
+        marks = [(t, d.decode("utf-8")) for t, ty, d in head if ty == 6]
+        pm = [(t, m) for t, m in marks if m in titles]
+        check([m for _t, m in pm] == titles, f"{lab}: маркеры частей {[m for _t, m in pm]}")
+        gaps = [(m, t, s_) for (t, m), s_ in zip(pm, starts) if t != s_]
+        check(not gaps and len(pm) == 6, f"{lab}: стыки частей с зазором или сдвигом {gaps}")
+        keys = [(t, struct.unpack(">bB", d)[0]) for t, ty, d in head if ty == 0x59]
+        check(keys == [(s_, g.KEY_SF[pt.key]) for s_, pt in zip(starts, parts)], f"{lab}: ключевые знаки {keys}")
+        tempi = [t for t, ty, d in head if ty == 0x51]
+        tsig = [t for t, ty, d in head if ty == 0x58]
+        check(all(s_ in tempi for s_ in starts) and all(s_ in tsig for s_ in starts),
+              f"{lab}: темп или размер не на начале каждой части")
+        ntracks = len(allt) - 1
+        if key == "harmony":
+            check(ntracks == 4, f"{lab}: дорожек {ntracks}, ожидалось 4")
+            chord_marks = [(t, m) for t, m in marks if m not in titles]
+            nch = sum(len(pt.harmony.chords) for pt in parts)
+            check(len(chord_marks) == nch, f"{lab}: маркеров аккордов {len(chord_marks)}, в H(t) {nch}")
+            notes = {}
+            for tr in allt[1:]:
+                for t, st, a in tr["ev"]:
+                    if st & 0xF0 == 0x90 and a[1] > 0:
+                        notes.setdefault(t, []).append(a[0])
+            bad_ch, off = 0, 0.0
+            for pt in parts:
+                for ch in pt.harmony.chords:
+                    t = int(round((off + ch.start) * g.TPQ))
+                    v = sorted(notes.get(t, []))
+                    if len(v) != 4 or v[0] % 12 != ch.bass or {x % 12 for x in v} != set(ch.tones):
+                        bad_ch += 1
+                off += pt.length
+            check(bad_ch == 0, f"{lab}: аккордов полотна не по H(t): {bad_ch}")
+        if key == "melody":
+            mel = sum(len(v) for v in want.values())
+            allnotes = sum(len(pt.ev[k]) for pt in parts for k in pt.ev)
+            print(f"{lab}: нот мелодического слоя {mel} из {allnotes} нот модели")
+            # в мелодии нет нот, которые в модели не мелодия: сравнить с ролями
+            nonmel, off = set(), 0.0
+            for pt in parts:
+                for k in pt.ev:
+                    for s_, _d, x, _v, lid in pt.ev[k]:
+                        if pt.roles.get(lid) != "melody":
+                            nonmel.add((orch[k][2], int(round((off + s_) * g.TPQ)), x))
+                off += pt.length
+            leaked = [(n, t, x) for n, lst in got.items() for t, x, _v in lst if (n, t, x) in nonmel]
+            check(not leaked, f"{lab}: в мелодии ноты не мелодического слоя {leaked[:5]}")
+        if key == "build":
+            model_tracks = {orch[k][2] for pt in parts for k in pt.ev if pt.ev[k]}
+            check(set(got) == model_tracks, f"{lab}: дорожки {sorted(got)} вместо {sorted(model_tracks)}")
+        print(f"{lab}: дорожек {ntracks}, нот {sum(c for _n, c, _s in stats)}, начала частей "
+              f"{[t / g.TPQ for t, _m in pm]} долей, стыков с зазором {len(gaps)}, "
+              f"дорожек слоя совпало нота в ноту {len(names) - len(bad)} из {len(names)}")
+    return total_overlaps
+
+
 def main():
     parts = [g.build_movement_model(n) for n in range(1, 7)]
     for pt in parts:
@@ -149,6 +242,7 @@ def main():
             for pt, f in zip(ps, FILES[1:]):
                 g.write_midi(tmp / f, [pt], g.ORCHESTRATION_FULL)
             g.write_midi(tmp / FILES[0], ps, g.ORCHESTRATION_FULL)
+            g.write_suites(tmp, ps, g.ORCHESTRATION_FULL)
             folder = tmp
         equal = 0
         for f in FILES:
@@ -169,6 +263,7 @@ def main():
                 print(f"{label}/{f}: дорожек {len(stats)}, нот {sum(c for _n, c, _s in stats)}, "
                       f"максимальный шаг CC11 {max(s for _n, c, s in stats)}")
         print(f"{label}: дорожек, совпавших с моделью нота в ноту: {equal}")
+        total_overlaps += suite_checks(folder, prog0, orch, parts, label)
     print(f"Пересечений одной высоты на канале во всех файлах (оба режима): {total_overlaps}")
     # К1: унисон C#5 на пятой ноте виолончели и R(A)
     p6 = parts[5]
