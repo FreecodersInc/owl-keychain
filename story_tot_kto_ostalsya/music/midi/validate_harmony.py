@@ -23,6 +23,11 @@ EPS = 1e-6
 
 LEONID_PART1 = [("Bb", "I"), ("Gm", "vi"), ("Cm", "ii"), ("F7", "V7"), ("Bb/D", "I6"), ("Eb", "IV"),
                 ("Am7b5", "viiø7"), ("D7", "V/vi"), ("Gm", "vi"), ("Cm7", "ii7"), ("F7", "V7"), ("Bb", "I")]
+# Форма первой части (сообщение 7365): прелюдия 32-40 тактов из двух периодов, каждый ровно по плану Леонида.
+# Период 1 не растянут: его доли те же, что в исходных 16 тактах; период 2 это вариация, а не копия.
+LEONID_PART1_BEATS = [12, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 12]
+LEONID_PART1_CADENCES = {3: "HC", 7: "HC/vi", 11: "PAC"}
+PART1_BARS = (32, 40)
 
 # Тематический материал по файлам 06 и 07: (часть, высоты подряд в одной линии)
 MATERIAL = {
@@ -139,10 +144,37 @@ def check_part(pt, n, prev_pt=None):
             rep.count("д", "шарнир IV")
     if n == 1:
         got = [(c.symbol, c.label) for c in tl.chords]
-        if got != LEONID_PART1:
-            rep.err("д", f"план первой части не совпадает с планом Леонида: {got}")
+        k = len(LEONID_PART1)
+        if got != LEONID_PART1 * 2:
+            rep.err("д", f"первая часть не два периода по плану Леонида: {got}")
         else:
             rep.count("д", "план Леонида, аккордов", len(got))
+            rep.count("д", "периодов по плану Леонида", 2)
+        bars = tl.end / 4.0
+        if not (PART1_BARS[0] <= bars <= PART1_BARS[1]):
+            rep.err("д", f"первая часть {bars:g} тактов, нужна прелюдия {PART1_BARS[0]}-{PART1_BARS[1]} тактов")
+        else:
+            rep.count("д", "тактов прелюдии", int(bars))
+        p1 = tl.chords[:k]
+        if [c.dur for c in p1] != LEONID_PART1_BEATS:
+            rep.err("д", f"период 1 изменён по длительностям: {[c.dur for c in p1]}")
+        p2_start = p1[-1].end if len(p1) == k else 0.0
+        if abs(p2_start - 64.0) > EPS:
+            rep.err("д", f"период 2 начинается не с такта 17, а в {where(p2_start)}")
+        for off in (0, k):
+            for i, cad in LEONID_PART1_CADENCES.items():
+                if off + i < len(tl.chords) and tl.chords[off + i].cadence != cad:
+                    rep.err("д", f"период {1 + off // k}: на {tl.chords[off + i].symbol} нет каденции {cad}")
+        # период 2 вариация, а не копия первого: мелодические линии второго периода не повторяют первый
+        def mel(a, b):
+            return sorted((round(s - a, 3), x) for lid, ns in lines.items() if roles.get(lid) == "melody"
+                          for s, _d, x in ns if a - EPS <= s < b - EPS)
+        m1, m2 = mel(0.0, p2_start), mel(p2_start, tl.end)
+        same = len(set(m1) & set(m2))
+        if not m2 or same * 2 > len(m2):
+            rep.err("д", f"период 2 повторяет период 1 ({same} из {len(m2)} мелодических звуков на тех же местах)")
+        else:
+            rep.count("д", "мелодических звуков периода 2 новых", len(m2) - same)
     for c in tl.chords:
         if not c.cadence:
             continue
