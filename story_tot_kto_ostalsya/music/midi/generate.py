@@ -4,8 +4,15 @@
 Генератор без зависимостей: пишет шесть частей и всю сюиту подряд в папку рядом с собой.
 Высоты, ритмы и соединения взяты из файлов 01, 02, 06 и 07 (темы A, B, C, R(A), T(R(A)),
 соединения К1, К2a, К3, К4). Темп 60, размер 4/4, время в четвертях.
-Запуск: python3 generate.py
+Черновик по разбору Леонида: семейства производных фраз из каждого зерна (файл 08),
+кульминация пятой части на появлении Сирени, CC11 Expression поверх velocity плавными
+дугами на каждую фразу, артикуляция (акцент начала, легато внутри фразы, деташе в фигурации).
+Оркестровка, электроника, колокольчики и прочие эффекты временно отключены (DRAFT_MUTE):
+звучат только голоса тем и фортепиано, R(A) челесты и эхо T(R(A)) переложены на фортепиано.
+Запуск: python3 generate.py, таблицы семейств: python3 generate.py --families
 """
+import math
+import sys
 import struct
 from pathlib import Path
 
@@ -46,7 +53,85 @@ INSTR = {
     "echo": ("Электроника: эхо T(R(A))", 98),
     "ph1": ("Электроника: фаза 1", 98),
     "ph2": ("Электроника: фаза 2", 98),
+    "pfE": ("Фортепиано: эхо T(R(A))", 0),
 }
+# Временно: всё, кроме голосов тем и фортепиано, молчит; тематический материал перекладывается
+DRAFT_ROUTE = {"cel": "pfR", "echo": "pfE", "cb": "pf"}
+DRAFT_MUTE = {"vn1", "vn2", "vib", "bell", "hum", "glass", "ph1", "ph2"}
+
+MAJOR = [0, 2, 4, 5, 7, 9, 11]
+TONIC = {"Bb": 10, "F": 5, "C": 0, "G": 7, "D": 2, "A": 9}
+
+
+def deg(x, tonic):
+    """Высота в диатоническую ступень (сквозной счёт, 0 это тоника)."""
+    o, r = divmod(x - tonic, 12)
+    i = max(j for j, v in enumerate(MAJOR) if v <= r)
+    return o * 7 + i
+
+
+def undeg(d, tonic):
+    o, i = divmod(d, 7)
+    return tonic + 12 * o + MAJOR[i]
+
+
+def nearest(d, idx, exclude_same=True):
+    best = None
+    for c in range(d - 7, d + 8):
+        if c % 7 == idx and not (exclude_same and c == d):
+            if best is None or abs(c - d) < abs(best - d):
+                best = c
+    return best
+
+
+# Кривые CC11 на фразу: (начало, вершина, место вершины 0..1, конец)
+CURVES = {
+    "arch": (66, 112, 0.62, 60),
+    "rise": (62, 108, 0.75, 92),
+    "tense": (70, 118, 0.9, 110),
+    "resolve": (80, 104, 0.35, 52),
+    "fade": (72, 96, 0.3, 40),
+}
+
+
+def family(seed, rhy, key, up=False):
+    """Шесть производных фраз одного зерна: (имя, высоты, ритм, кривая)."""
+    t = TONIC[key]
+    d = [deg(x, t) for x in seed]
+    n = len(seed)
+    k = (n + 1) // 2
+    out = {}
+    out["начало"] = (seed[:k], rhy[:k - 1] + [max(2, rhy[k - 1])], "rise")
+    tail = [undeg(x - 1, t) for x in d[k - 1:]]
+    out["продолжение"] = (tail, rhy[k - 1:], "arch")
+    seq, srh = [], []
+    for st in ((0, 1, 2) if up else (0, -1, -2)):
+        seq += [undeg(x + st, t) for x in d[:3]]
+        srh += rhy[:3]
+    srh[-1] = 2
+    out["секвенция"] = (seq, srh, "rise" if up else "arch")
+    lt = nearest(d[2], 6)
+    out["напряжённое окончание"] = ([undeg(x, t) for x in d[:3]] + [undeg(lt, t)], rhy[:3] + [4], "tense")
+    tn = max(c for c in range(d[2] - 7, d[2] + 1) if c % 7 == 0)
+    if tn == d[2]:
+        tn -= 7
+    path = list(range(d[2] - 1, tn - 1, -1))
+    if len(path) > 4:
+        path = path[-4:]
+    out["разрешающее окончание"] = ([undeg(x, t) for x in d[:3] + path], rhy[:3] + [1] * (len(path) - 1) + [4], "resolve")
+    f4 = nearest(d[2], 3)
+    out["незавершённая фраза"] = ([undeg(x, t) for x in d[:3]] + [undeg(f4, t)], rhy[:3] + [2], "fade")
+    return out
+
+
+NN = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+
+
+def nn(x, key):
+    names = NN[:]
+    if key in ("G", "D", "A"):
+        names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    return f"{names[x % 12]}{x // 12 - 1}"
 ORDER = list(INSTR)
 
 
@@ -56,6 +141,7 @@ class Part:
         self.key = key
         self.ev = {k: [] for k in INSTR}
         self.length = 0.0
+        self.cc = {k: [] for k in INSTR}
 
     def n(self, track, start, dur, pitch, vel=64):
         pitches = pitch if isinstance(pitch, (list, tuple)) else [pitch]
@@ -63,12 +149,22 @@ class Part:
             self.ev[track].append((start, dur, x, vel))
         self.length = max(self.length, start + dur)
 
-    def line(self, track, start, pitches, durs, vel=64):
+    def line(self, track, start, pitches, durs, vel=64, curve="arch"):
+        """Фраза: акцент на начале, легато внутри, спад к концу, дуга CC11 на всю фразу."""
         t = start
-        for x, d in zip(pitches, durs):
-            self.n(track, t, d, x, vel)
+        last = len(pitches) - 1
+        for i, (x, d) in enumerate(zip(pitches, durs)):
+            v = vel + 8 if i == 0 else (vel + 4 if curve == "tense" else vel - 8) if i == last else vel
+            leg = 0.04 if i < last and pitches[i + 1] != x else 0.0
+            self.n(track, t, d + leg, x, max(1, min(127, v)))
             t += d
+        self.cc[track].append((start, t, curve))
         return t
+
+    def fam(self, track, start, seed, rhy, name, vel=60, shift=0, up=False):
+        """Производная фраза из семейства зерна (файл 08), shift в октавах."""
+        xs, rs, curve = family(seed, rhy, self.key, up)[name]
+        return self.line(track, start, [x + 12 * shift for x in xs], rs, vel, curve)
 
 
 def bar(n):
@@ -109,13 +205,31 @@ def write_midi(path, parts):
         head.append((int(off * TPQ), 1, meta(0x06, pt.title.encode("utf-8"))))
         off += pt.length + 2.0
     tracks.append(track_chunk(head))
+    for pt in parts:
+        for src, dst in DRAFT_ROUTE.items():
+            if pt.ev[src]:
+                pt.ev[dst] += pt.ev[src]
+                pt.cc[dst] += pt.cc[src]
+                pt.ev[src], pt.cc[src] = [], []
+        for k in DRAFT_MUTE:
+            pt.ev[k], pt.cc[k] = [], []
     used = [k for k in ORDER if any(pt.ev[k] for pt in parts)]
     for ch_i, k in enumerate(used):
         ch = ch_i if ch_i < 9 else ch_i + 1
         name, prog = INSTR[k]
-        ev = [(0, 0, meta(0x03, name.encode("utf-8"))), (0, 1, bytes([0xC0 | ch, prog]))]
+        ev = [(0, 0, meta(0x03, name.encode("utf-8"))), (0, 1, bytes([0xC0 | ch, prog])),
+              (0, 1, bytes([0xB0 | ch, 11, 96]))]
         off = 0.0
         for pt in parts:
+            for s0, s1, cv in pt.cc[k]:
+                lo, hi, at, end = CURVES[cv]
+                steps = max(2, int((s1 - s0) * 4))
+                for j in range(steps + 1):
+                    x = j / steps
+                    val = lo + (hi - lo) * math.sin(math.pi / 2 * x / at) if x < at else \
+                        hi - (hi - end) * (1 - math.cos(math.pi / 2 * (x - at) / (1 - at)))
+                    ev.append((int(round((off + s0 + x * (s1 - s0)) * TPQ)), 1, bytes([0xB0 | ch, 11, int(round(val))])))
+                ev.append((int(round((off + s1) * TPQ)) + 2, 1, bytes([0xB0 | ch, 11, 96])))
             for s, d, x, v in pt.ev[k]:
                 a = int(round((off + s) * TPQ))
                 b = int(round((off + s + d) * TPQ)) - 4
@@ -131,6 +245,18 @@ def write_midi(path, parts):
 A_RHY = [1, 1, 1, 1, 4, 1, 1, 1, 1]
 B_RHY = [1, 3, 1, 1, 2, 4]
 C_RHY = [1, 1, 1, 1, 4]
+# Зёрна в первой части (Bb), от них семейства во всех частях транспонируются диатонически
+SEED_A = ps("D5 Bb4 C5 Eb5 D5 C5 Eb5 D5 F5")
+SEED_B = ps("Bb4 G5 F5 D5 C5 Bb4")
+SEED_C = ps("D5 Eb5 D5 Bb4 C5")
+
+
+def tr(seed, key):
+    """Зерно из Bb в ту же ступень другой тональности, ближайший регистр."""
+    sh = (TONIC[key] - TONIC["Bb"]) % 12
+    if sh > 6:
+        sh -= 12
+    return [x + sh for x in seed]
 
 
 def chord_arp(pt, start, notes, vel=50, full=True):
@@ -138,10 +264,10 @@ def chord_arp(pt, start, notes, vel=50, full=True):
     fig = [notes[0], notes[1], notes[2], notes[3], notes[4], notes[3], notes[2], notes[1]]
     if full:
         for i, x in enumerate(fig):
-            pt.n("pf", start + i * 0.5, 0.5, x, vel - (0 if i % 4 else -6))
+            pt.n("pf", start + i * 0.5, 0.42, x, vel - (0 if i % 4 else -6))
     else:
         for i, x in enumerate(fig[:4]):
-            pt.n("pf", start + i * 0.5, 0.5, x, vel)
+            pt.n("pf", start + i * 0.5, 0.42, x, vel)
         pt.n("pf", start + 2, 2, [notes[0], notes[2], notes[3], notes[4]], vel - 8)
 
 
@@ -169,7 +295,11 @@ def part1():
     # Личность у виолончели, центр D5 на целой (такты 8–10)
     pt.line("vc", bar(8), ps("D5 Bb4 C5 Eb5 D5 C5 Eb5 D5 F5"), A_RHY, 74)
     # Вопрос у кларнета, остановка на C5 над V (такты 11–12)
-    pt.line("cl", bar(11), ps("D5 Eb5 D5 Bb4 C5"), C_RHY, 68)
+    pt.line("cl", bar(11), ps("D5 Eb5 D5 Bb4 C5"), C_RHY, 68, "tense")
+    # между проведениями: Память продолжается под Личностью, Вопрос развивается секвенцией к каденции
+    pt.fam("va", bar(8) + 1, SEED_B, B_RHY, "продолжение", 52, -1)
+    pt.fam("cl", bar(13), SEED_C, C_RHY, "секвенция", 60)
+    pt.fam("vc", bar(14) + 1, SEED_A, A_RHY, "разрешающее окончание", 62, -1)
     pt.length = bar(17) + 2
     return pt
 
@@ -195,6 +325,8 @@ def part2():
             # такт 12 это V третьего периода: зависший таймер 00:07:00, фермата на C7, гул, тишина
             pt.n("pf", t, 6, ps("C3 E3 Bb3 G4"), 48)
             pt.n("hum", t, 6, p("C2"), 40)
+            # над зависшим таймером Вопрос обрывается незавершённой фразой
+            pt.fam("cl", t + 1, tr(SEED_C, "F"), C_RHY, "незавершённая фраза", 54)
             t += 8.0
             continue
         strings_eighths(pt, t, 4, ch)
@@ -212,6 +344,8 @@ def part2():
     # Личность у виолончели ровными половинными над первым периодом
     s = starts[1]
     pt.line("vc", s, ps("A4 F4 G4 Bb4 A4 G4 Bb4 A4 C5"), [2] * 9, 70)
+    # перед рождением копии Личность пробует себя началом и напряжённым окончанием
+    pt.fam("vc", starts[0], tr(SEED_A, "F"), A_RHY, "начало", 60, -1)
     # на последних нотах Личности челеста начинает R(A): рождение копии, затем канон К4
     s2 = s + 16.0
     R = ps("C5 A4 Bb4 G4 A4 Bb4 G4 F4 A4")
@@ -255,7 +389,7 @@ def part3():
     pt.n("vn1", bar(6) + 1, 7, p("A5"), 38)
     # фрагмент Вопроса III – IV – III, кларнет издалека сквозь пэд
     pt.line("cl", bar(8), ps("E5 F5 E5"), [1, 1, 2], 46)
-    pt.line("cl", bar(12), ps("E5 F5 E5"), [1, 1, 2], 42)
+    pt.fam("cl", bar(12), tr(SEED_C, "C"), C_RHY, "незавершённая фраза", 44)
     # R(A) издалека, одноголосно
     pt.line("cel", bar(9), ps("G5 E5 F5 D5 E5 F5 D5 C5 E5"), A_RHY, 40)
     pt.length = bar(17) + 2
@@ -282,7 +416,11 @@ def part4():
     pt.n("vn1", bar(8), 4, ps("C4 E4 G4 C5"), 42)
     pt.n("va", bar(8), 4, p("E3"), 40)
     # Вопрос у кларнета над органным пунктом
-    pt.line("cl", bar(9), ps("B4 C5 B4 G4 A4"), C_RHY, 60)
+    pt.line("cl", bar(9), ps("B4 C5 B4 G4 A4"), C_RHY, 60, "tense")
+    # Вопрос развивается: секвенция вверх, напряжённое окончание над органным пунктом, разрешение к каденции
+    t = pt.fam("cl", bar(11), tr(SEED_C, "G"), C_RHY, "секвенция", 58, 0, True)
+    pt.fam("cl", t + 1, tr(SEED_C, "G"), C_RHY, "напряжённое окончание", 62)
+    pt.fam("vc", bar(16), tr(SEED_A, "G"), A_RHY, "разрешающее окончание", 64, -1)
     # электроника: две копии R(A) с разной скоростью, фазы расходятся
     R = ps("D5 B4 C5 A4 B4 C5 A4 G4 B4")
     pt.line("ph1", bar(11), R + R[:5], [2.0] * 14, 44)
@@ -317,26 +455,26 @@ def part5():
     s = bar(10)
     pt.line("vc", s, ps("F#4 D4 E4 G4 F#4 E4 G4 F#4 A4"), [2] * 9, 76)
     pt.line("pfR", s, ps("A3 F#3 G3 E3 F#3 G3 E3 D3 F#3"), [2] * 9, 66)
-    # над ними Память полностью у альта и первой скрипки
-    pt.line("va", s, ps("D5 B5 A5 F#5 E5 D5"), B_RHY, 70)
-    pt.line("vn1", s, ps("D6 B6 A6 F#6 E6 D6"), B_RHY, 58)
-    # нисходящий тетрахорд D – C# – B – A в басу
-    pt.line("cb", s, ps("D2 C#2 B1 A1"), [4] * 4, 60)
-    # средние голоса входят по одному
-    pt.n("vn2", bar(11), 12, p("A4"), 40)
-    pt.n("glass", bar(12), 8, ps("F#4 A4"), 34)
-    # вершина: аккорд на каждую долю, полный средний регистр, mf – f
-    peak = ["D3 A3 F#4 D5", "B2 B3 F#4 D5", "E3 B3 G4 E5", "A2 A3 E4 C#5",
-            "F#3 A3 F#4 C#5", "G3 B3 G4 D5", "E3 B3 G4 E5", "A2 C#4 G4 E5"]
-    for i, ch in enumerate(peak):
-        v = 74 + i * 3
-        pt.n("vn1", bar(15) + i, 1, ps(ch)[2:], v)
-        pt.n("va", bar(15) + i, 1, ps(ch)[1], v - 6)
-        pt.n("pf", bar(15) + i, 1, ps(ch), v - 4)
+    # после синхронизации Память только намечена началом, Вопрос секвенцией тянет вверх
+    pt.fam("va", bar(12), tr(SEED_B, "D"), B_RHY, "начало", 58)
+    pt.fam("cl", bar(13), tr(SEED_C, "D"), C_RHY, "секвенция", 60, 0, True)
+    # нисходящий тетрахорд D – C# – B – A в басу ведёт к вершине
+    pt.line("cb", bar(11), ps("D2 C#2 B1 A1"), [4] * 4, 60, "rise")
+    # КУЛЬМИНАЦИЯ ровно на появлении Сирени: Память целиком у альта, каждая её нота это верхний
+    # голос своей гармонии, гармония меняется вместе с мелодией, на сексте B5 максимум
+    s = bar(15)
+    pt.line("va", s, ps("D5 B5 A5 F#5 E5 D5"), B_RHY, 92, "arch")
+    peak = [(0, 1, "D2 A2 F#3 A3 D4", 84), (1, 1, "E2 B2 G3 D4 G4", 96), (2, 1, "G2 B2 G3 D4 G4", 102),
+            (3, 1, "E2 B2 G3 C#4 G4", 110), (4, 1, "A2 A3 D4 F#4", 98), (5, 1, "D2 A2 D3 A3 D4", 88),
+            (6, 2, "A1 A2 C#3 G3 C#4", 80), (8, 4, "D2 A2 F#3 A3", 66)]
+    for o, d, ch, v in peak:
+        pt.n("pf", s + o, d, ps(ch), v)
+    pt.cc["pf"].append((s, s + 12, "arch"))
+    pt.line("vc", s + 1, ps("D4 E4 G4 C#4 D4 F#4 E4 D4"), [1, 1, 1, 1, 1, 1, 2, 4], 80, "arch")
     # сразу pp, девять ударов колокольчика снова в пульс
-    pt.n("pf", bar(17), 4, ps("D3 A3 F#4"), 30)
+    pt.n("pf", bar(18), 4, ps("D3 A3 F#4"), 30)
     for k in range(9):
-        pt.n("bell", bar(17) + k, 1, p("D6"), 54)
+        pt.n("bell", bar(18) + k, 1, p("D6"), 54)
     # конец: ii6 – V7 – I, тоника D
     pt.n("pf", bar(20), 2, ps("G2 E3 B3 E4"), 46)
     pt.n("pf", bar(20) + 2, 2, ps("A2 E3 G3 C#4"), 46)
@@ -364,9 +502,11 @@ def part6():
     pt.n("hum", s, 18, p("A1"), 28)
     # коротко Память у альта
     pt.line("va", bar(7), ps("A4 F#5 E5 C#5 B4 A4"), B_RHY, 64)
+    # Память отвечает себе разрешающим окончанием под последним Вопросом
+    pt.fam("va", bar(10), tr(SEED_B, "A"), B_RHY, "разрешающее окончание", 50, -1)
     pt.n("pf", bar(7), 12, ps("A2 E3"), 30)
     # последний Вопрос у кларнета, последняя нота B4 над тоникой как нона
-    pt.line("cl", bar(10), ps("C#5 D5 C#5 A4 B4"), C_RHY, 62)
+    pt.line("cl", bar(10), ps("C#5 D5 C#5 A4 B4"), C_RHY, 62, "fade")
     pt.n("pf", bar(10), 8, ps("A2 E3 C#4"), 34)
     # каденция IV – I, финальная вертикаль E5 над C#5
     pt.n("pf", bar(12), 4, ps("D2 A2 F#3 D4"), 40)
@@ -379,7 +519,21 @@ def part6():
     return pt
 
 
+def families_md():
+    names = {"A": ("Личность A", SEED_A, A_RHY, False), "B": ("Память B", SEED_B, B_RHY, False),
+             "C": ("Вопрос C", SEED_C, C_RHY, True)}
+    for code, (title, seed, rhy, up) in names.items():
+        print(f"### {title}\n")
+        print("| Фраза | Высоты (Bb) | Ритм, четверти | CC11 |\n|---|---|---|---|")
+        for nm, (xs, rs, cv) in family(seed, rhy, "Bb", up).items():
+            print(f"| {nm} | {' '.join(nn(x, 'Bb') for x in xs)} | {' '.join(str(r) for r in rs)} | {cv} |")
+        print()
+
+
 def main():
+    if "--families" in sys.argv:
+        families_md()
+        return
     out = HERE
     parts = [part1(), part2(), part3(), part4(), part5(), part6()]
     files = ["1_devyat_vechera_Bb.mid", "2_spravka_v_treh_ekzemplyarah_F.mid", "3_tyazhelyi_C.mid",
