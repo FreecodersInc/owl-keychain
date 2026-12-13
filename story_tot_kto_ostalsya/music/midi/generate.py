@@ -7,9 +7,15 @@
 Черновик по разбору Леонида: семейства производных фраз из каждого зерна (файл 08),
 кульминация пятой части на появлении Сирени, CC11 Expression поверх velocity плавными
 дугами на каждую фразу, артикуляция (акцент начала, легато внутри фразы, деташе в фигурации).
-Оркестровка, электроника, колокольчики и прочие эффекты временно отключены (DRAFT_MUTE):
-звучат только голоса тем и фортепиано, R(A) челесты и эхо T(R(A)) переложены на фортепиано.
-Запуск: python3 generate.py, таблицы семейств: python3 generate.py --families
+Два слоя. Музыкальная модель (part1..part6, build_movement_model) хранит всю музыкальную логику:
+каждый голос, фразу, контрголос, аккомпанемент, бас, канон. Оркестровка (ORCHESTRATION_FULL и
+ORCHESTRATION_DRAFT_PIANO) только отображает логические голоса модели в (канал, программа GM, имя
+дорожки) и ничего не отбрасывает, не глушит и не переносит между голосами. Каждый голос модели
+живёт на своём канале MIDI (0..8 и 10..15, канал 9 ударные не занят), поэтому одинаковые высоты
+разных голосов не сталкиваются. Внутри голоса санитайзер не допускает двух одновременных нот
+одной высоты (предыдущая обрезается перед следующей), в конце записи стоит жёсткая проверка.
+Запуск: python3 generate.py (черновик, все голоса программой 0 GM), python3 generate.py --full
+(оркестровка по программам GM, пишет в подпапку full/), таблицы семейств: python3 generate.py --families
 """
 import math
 import sys
@@ -35,30 +41,30 @@ def ps(text):
     return [p(x) for x in text.split()]
 
 
-# Инструменты: (название дорожки, программа GM)
-INSTR = {
-    "vc": ("Виолончель: Личность A", 42),
-    "pf": ("Фортепиано", 0),
-    "pfR": ("Фортепиано: R(A)", 0),
-    "va": ("Альт: Память B", 41),
-    "vn1": ("Скрипка I", 40),
-    "vn2": ("Скрипка II", 40),
-    "cl": ("Кларнет in A: Вопрос C", 71),
-    "cel": ("Челеста: R(A)", 8),
-    "vib": ("Вибрафон без мотора", 11),
-    "bell": ("Колокольчик", 14),
-    "cb": ("Бас", 43),
-    "hum": ("Электроника: синусовый гул", 89),
-    "glass": ("Электроника: стеклянный пэд", 92),
-    "echo": ("Электроника: эхо T(R(A))", 98),
-    "ph1": ("Электроника: фаза 1", 98),
-    "ph2": ("Электроника: фаза 2", 98),
-    "pfE": ("Фортепиано: эхо T(R(A))", 0),
+# Оркестровка: логический голос модели -> (канал MIDI, программа GM, имя дорожки).
+# Канал 9 (ударные) не используется. Оркестровка только отображает, музыкальной логики в ней нет.
+ORCHESTRATION_FULL = {
+    "vc": (0, 42, "Виолончель: Личность A"),
+    "pf": (1, 0, "Фортепиано"),
+    "pfR": (2, 0, "Фортепиано: R(A)"),
+    "va": (3, 41, "Альт: Память B"),
+    "vn1": (4, 40, "Скрипка I"),
+    "vn2": (5, 40, "Скрипка II"),
+    "cl": (6, 71, "Кларнет in A: Вопрос C"),
+    "cel": (7, 8, "Челеста: R(A)"),
+    "bell": (8, 14, "Колокольчик"),
+    "cb": (10, 43, "Бас"),
+    "hum": (11, 89, "Электроника: синусовый гул"),
+    "glass": (12, 92, "Электроника: стеклянный пэд"),
+    "echo": (13, 98, "Электроника: эхо T(R(A))"),
+    "ph1": (14, 98, "Электроника: фаза 1"),
+    "ph2": (15, 98, "Электроника: фаза 2"),
 }
-# Временно: всё, кроме голосов тем и фортепиано, молчит; тематический материал перекладывается
-DRAFT_ROUTE = {"cel": "pfR", "echo": "pfE", "cb": "pf"}
-DRAFT_PIANO = True  # пока скелет не утверждён, все голоса звучат программой 0 GM (рояль)
-DRAFT_MUTE = {"vn1", "vn2", "vib", "bell", "hum", "glass", "ph1", "ph2"}
+# Черновой скелет: те же голоса на тех же каналах, у всех программа 0 GM (рояль)
+ORCHESTRATION_DRAFT_PIANO = {v: (ch, 0, name) for v, (ch, _prog, name) in ORCHESTRATION_FULL.items()}
+MODEL_VOICES = tuple(ORCHESTRATION_FULL)
+assert len({c for c, _p, _n in ORCHESTRATION_FULL.values()}) == len(ORCHESTRATION_FULL)
+assert all(0 <= c <= 15 and c != 9 for c, _p, _n in ORCHESTRATION_FULL.values())
 
 MAJOR = [0, 2, 4, 5, 7, 9, 11]
 TONIC = {"Bb": 10, "F": 5, "C": 0, "G": 7, "D": 2, "A": 9}
@@ -134,16 +140,15 @@ def nn(x, key):
     if key in ("G", "D", "A"):
         names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
     return f"{names[x % 12]}{x // 12 - 1}"
-ORDER = list(INSTR)
 
 
 class Part:
     def __init__(self, title, key):
         self.title = title
         self.key = key
-        self.ev = {k: [] for k in INSTR}
+        self.ev = {k: [] for k in MODEL_VOICES}
         self.length = 0.0
-        self.cc = {k: [] for k in INSTR}
+        self.cc = {k: [] for k in MODEL_VOICES}
 
     def n(self, track, start, dur, pitch, vel=64):
         pitches = pitch if isinstance(pitch, (list, tuple)) else [pitch]
@@ -197,7 +202,96 @@ def track_chunk(events):
     return b"MTrk" + struct.pack(">I", len(out)) + out
 
 
-def write_midi(path, parts):
+CC_BASE = 96  # CC11 вне фраз
+CC_RATE = 8  # событий CC11 на долю
+
+
+def arc_value(cv, x):
+    lo, hi, at, end = CURVES[cv]
+    if x < at:
+        return lo + (hi - lo) * math.sin(math.pi / 2 * x / at)
+    return hi - (hi - end) * (1 - math.cos(math.pi / 2 * (x - at) / (1 - at)))
+
+
+def cc11_events(arcs):
+    """CC11 одного голоса: дуга на каждую фразу, стыки и паузы сглажены (без скачков на сотню).
+    Следующая дуга вырастает из конечного значения предыдущей (или из базы 96 после паузы)."""
+    evs = {}
+    prev_end, prev_val = None, CC_BASE
+    evs[0] = CC_BASE
+    for s0, s1, cv in sorted(arcs):
+        if prev_end is not None and s0 < prev_end:  # дуги внахлёст: новая вытесняет хвост старой
+            evs = {t: v for t, v in evs.items() if t <= int(round(s0 * TPQ))}
+            prev_val = evs[max(evs)]
+        elif prev_end is not None and s0 - prev_end > 1.0:  # пауза: плавный возврат к базе
+            for j in range(1, CC_RATE + 1):
+                evs[int(round((prev_end + j / CC_RATE) * TPQ))] = int(round(prev_val + (CC_BASE - prev_val) * j / CC_RATE))
+            prev_val = CC_BASE
+        elif prev_end is None:
+            prev_val = CC_BASE
+        win = min(1.0, 0.5 * (s1 - s0))
+        steps = max(CC_RATE, int((s1 - s0) * CC_RATE))
+        for j in range(steps + 1):
+            x = j / steps
+            t = s0 + x * (s1 - s0)
+            val = arc_value(cv, x)
+            if t - s0 < win:
+                w = (t - s0) / win
+                w = w * w * (3 - 2 * w)
+                val = prev_val * (1 - w) + val * w
+            evs[int(round(t * TPQ))] = max(0, min(127, int(round(val))))
+        prev_end, prev_val = s1, evs[max(evs)]
+    if prev_end is not None:
+        for j in range(1, CC_RATE + 1):
+            evs[int(round((prev_end + j / CC_RATE) * TPQ))] = int(round(prev_val + (CC_BASE - prev_val) * j / CC_RATE))
+    return sorted(evs.items())
+
+
+GAP = 0.02  # доли: зазор между обрезанной нотой и следующей той же высоты
+MIN_DUR = 0.03
+
+
+def sanitize_model(pt):
+    """Внутри голоса нет двух одновременных нот одной высоты: дубли склеиваются, предыдущая нота
+    обрезается перед следующей. Ноты не пропадают, кроме полных дублей (старт и высота совпали)."""
+    for k, notes in pt.ev.items():
+        by = {}
+        for s0, d0, x, v in notes:
+            by.setdefault(x, []).append([s0, d0, v])
+        out = []
+        for x, lst in by.items():
+            lst.sort()
+            merged = []
+            for s0, d0, v in lst:
+                if merged and abs(merged[-1][0] - s0) < 1e-6:
+                    merged[-1][1] = max(merged[-1][1], d0)
+                    merged[-1][2] = max(merged[-1][2], v)
+                else:
+                    merged.append([s0, d0, v])
+            for a, b in zip(merged, merged[1:]):
+                if a[0] + a[1] > b[0] - GAP:
+                    if b[0] - a[0] - GAP < MIN_DUR:
+                        raise ValueError(f"{pt.title}: {k} {x}: ноты одной высоты ближе {GAP + MIN_DUR} доли")
+                    a[1] = b[0] - a[0] - GAP
+            out += [(s0, d0, x, v) for s0, d0, v in merged]
+        pt.ev[k] = sorted(out)
+
+
+def assert_no_overlap(tracks_events, label):
+    """Жёсткая проверка: на канале нет двух note_on одной высоты без note_off между ними."""
+    for ch, evs in tracks_events.items():
+        active = {}
+        for tick, order, data in sorted(evs, key=lambda e: (e[0], e[1])):
+            if data[0] & 0xF0 == 0x90 and data[2] > 0:
+                key = data[1]
+                if active.get(key):
+                    raise AssertionError(f"{label}: канал {ch}, высота {key}, такт тиков {tick}: повторный note_on")
+                active[key] = 1
+            elif data[0] & 0xF0 == 0x80:
+                active[data[1]] = 0
+
+
+def write_midi(path, parts, orch):
     tracks = []
     head = [(0, 0, meta(0x03, "Тот, кто остался".encode("utf-8"))),
             (0, 0, meta(0x51, struct.pack(">I", 1000000)[1:])),
@@ -208,13 +302,7 @@ def write_midi(path, parts):
         off += pt.length + 2.0
     tracks.append(track_chunk(head))
     for pt in parts:
-        for src, dst in DRAFT_ROUTE.items():
-            if pt.ev[src]:
-                pt.ev[dst] += pt.ev[src]
-                pt.cc[dst] += pt.cc[src]
-                pt.ev[src], pt.cc[src] = [], []
-        for k in DRAFT_MUTE:
-            pt.ev[k], pt.cc[k] = [], []
+        sanitize_model(pt)
         # дорожки без фразовых кривых (аккомпанемент, бас) получают дугу CC11 на каждые до 8 долей
         for k, notes in pt.ev.items():
             spans = sorted(pt.cc[k])
@@ -227,30 +315,30 @@ def write_midi(path, parts):
                 else:
                     pt.cc[k].append((s0, s0 + d0, "auto"))
                 spans = sorted(pt.cc[k])
-    used = [k for k in ORDER if any(pt.ev[k] for pt in parts)]
-    for ch_i, k in enumerate(used):
-        ch = ch_i if ch_i < 9 else ch_i + 1
-        name, prog = INSTR[k]
-        ev = [(0, 0, meta(0x03, name.encode("utf-8"))), (0, 1, bytes([0xC0 | ch, 0 if DRAFT_PIANO else prog])),
+    used = [k for k in MODEL_VOICES if any(pt.ev[k] for pt in parts)]
+    note_events = {}
+    for k in used:
+        ch, prog, name = orch[k]
+        ev = [(0, 0, meta(0x03, name.encode("utf-8"))), (0, 1, bytes([0xC0 | ch, prog])),
               (0, 1, bytes([0xB0 | ch, 11, 96]))]
-        off = 0.0
+        n_model = 0
+        arcs, off = [], 0.0
         for pt in parts:
-            for s0, s1, cv in pt.cc[k]:
-                lo, hi, at, end = CURVES[cv]
-                steps = max(2, int((s1 - s0) * 4))
-                for j in range(steps + 1):
-                    x = j / steps
-                    val = lo + (hi - lo) * math.sin(math.pi / 2 * x / at) if x < at else \
-                        hi - (hi - end) * (1 - math.cos(math.pi / 2 * (x - at) / (1 - at)))
-                    ev.append((int(round((off + s0 + x * (s1 - s0)) * TPQ)), 1, bytes([0xB0 | ch, 11, int(round(val))])))
-                ev.append((int(round((off + s1) * TPQ)) + 2, 1, bytes([0xB0 | ch, 11, 96])))
+            arcs += [(off + s0, off + s1, cv) for s0, s1, cv in pt.cc[k]]
             for s, d, x, v in pt.ev[k]:
                 a = int(round((off + s) * TPQ))
                 b = int(round((off + s + d) * TPQ)) - 4
                 ev.append((a, 3, bytes([0x90 | ch, x, v])))
                 ev.append((b, 2, bytes([0x80 | ch, x, 0])))
+                n_model += 1
             off += pt.length + 2.0
+        for tick, val in cc11_events(arcs):
+            ev.append((tick, 1, bytes([0xB0 | ch, 11, val])))
+        n_out = sum(1 for e in ev if e[2][0] & 0xF0 == 0x90)
+        assert n_out == n_model, f"{path.name}: голос {k}: в модели {n_model} нот, в MIDI {n_out}"
+        note_events[ch] = ev
         tracks.append(track_chunk(ev))
+    assert_no_overlap(note_events, path.name)
     data = b"MThd" + struct.pack(">IHHH", 6, 1, len(tracks), TPQ) + b"".join(tracks)
     path.write_bytes(data)
 
@@ -544,20 +632,28 @@ def families_md():
         print()
 
 
+def build_movement_model(n):
+    """Музыкальная модель части n (1..6): все голоса, фразы, аккомпанемент и бас."""
+    return (part1, part2, part3, part4, part5, part6)[n - 1]()
+
+
 def main():
     if "--families" in sys.argv:
         families_md()
         return
-    out = HERE
-    parts = [part1(), part2(), part3(), part4(), part5(), part6()]
+    full = "--full" in sys.argv
+    orch = ORCHESTRATION_FULL if full else ORCHESTRATION_DRAFT_PIANO
+    out = HERE / "full" if full else HERE
+    out.mkdir(exist_ok=True)
+    parts = [build_movement_model(n) for n in range(1, 7)]
     files = ["1_devyat_vechera_Bb.mid", "2_spravka_v_treh_ekzemplyarah_F.mid", "3_tyazhelyi_C.mid",
              "4_svodka_G.mid", "5_toska_po_grafiku_D.mid", "6_pachka_v_levom_karmane_A.mid"]
     total = 0.0
     for pt, f in zip(parts, files):
-        write_midi(out / f, [pt])
+        write_midi(out / f, [pt], orch)
         total += pt.length
         print(f"{f}: {pt.length:.0f} c")
-    write_midi(out / "0_syuita_celikom.mid", parts)
+    write_midi(out / "0_syuita_celikom.mid", parts, orch)
     print(f"0_syuita_celikom.mid: {total + 2 * len(parts):.0f} c")
 
 
