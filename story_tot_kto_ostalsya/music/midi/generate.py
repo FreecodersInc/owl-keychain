@@ -11,11 +11,14 @@
 каждый голос, фразу, контрголос, аккомпанемент, бас, канон. Оркестровка (ORCHESTRATION_FULL и
 ORCHESTRATION_DRAFT_PIANO) только отображает логические голоса модели в (канал, программа GM, имя
 дорожки) и ничего не отбрасывает, не глушит и не переносит между голосами. Каждый голос модели
-живёт на своём канале MIDI (0..8 и 10..15, канал 9 ударные не занят), поэтому одинаковые высоты
+живёт на своём канале MIDI (0..8 и 10..15, канал 9 ударные не занят; таблица SEATING одна на все
+оркестрованные файлы), поэтому одинаковые высоты
 разных голосов не сталкиваются. Внутри голоса санитайзер не допускает двух одновременных нот
 одной высоты (предыдущая обрезается перед следующей), в конце записи стоит жёсткая проверка.
-Запуск: python3 generate.py (черновик, все голоса программой 0 GM), python3 generate.py --full
-(оркестровка по программам GM, пишет в подпапку full/), таблицы семейств: python3 generate.py --families
+Запуск: python3 generate.py (черновик, все голоса программой 0 GM; кроме 0_sborka_dlya_orkestrovki.mid,
+она всегда в полной оркестровке: программы GM, посадка оркестра CC10, балансы CC7 и CC91 из таблицы
+SEATING), python3 generate.py --full (все файлы в той же оркестровке, пишет в подпапку full/),
+таблицы семейств: python3 generate.py --families
 """
 import math
 import sys
@@ -44,30 +47,56 @@ def ps(text):
     return [p(x) for x in text.split()]
 
 
-# Оркестровка: логический голос модели -> (канал MIDI, программа GM, имя дорожки).
-# Канал 9 (ударные) не используется. Оркестровка только отображает, музыкальной логики в ней нет.
-ORCHESTRATION_FULL = {
-    "vc": (0, 42, "Виолончель: Личность A"),
-    "pf": (1, 0, "Фортепиано"),
-    "pfR": (2, 0, "Фортепиано: R(A)"),
-    "va": (3, 41, "Альт: Память B"),
-    "vn1": (4, 40, "Скрипка I"),
-    "vn2": (5, 40, "Скрипка II"),
-    "cl": (6, 71, "Кларнет in A: Вопрос C"),
-    "cel": (7, 8, "Челеста: R(A)"),
-    "bell": (8, 14, "Колокольчик"),
-    "cb": (10, 43, "Бас"),
-    "hum": (11, 89, "Электроника: синусовый гул"),
-    "glass": (12, 92, "Электроника: стеклянный пэд"),
-    "echo": (13, 98, "Электроника: эхо T(R(A))"),
-    "ph1": (14, 98, "Электроника: фаза 1"),
-    "ph2": (15, 98, "Электроника: фаза 2"),
-}
-# Черновой скелет: те же голоса на тех же каналах, у всех программа 0 GM (рояль)
-ORCHESTRATION_DRAFT_PIANO = {v: (ch, 0, name) for v, (ch, _prog, name) in ORCHESTRATION_FULL.items()}
-MODEL_VOICES = tuple(ORCHESTRATION_FULL)
-assert len({c for c, _p, _n in ORCHESTRATION_FULL.values()}) == len(ORCHESTRATION_FULL)
-assert all(0 <= c <= 15 and c != 9 for c, _p, _n in ORCHESTRATION_FULL.values())
+# Оркестровка: единая таблица посадки оркестра (единственный источник правды для всех оркестрованных
+# файлов и для verify_music.py). Строка: логический голос модели -> (группа, подпись дорожки, канал MIDI,
+# программа GM, CC10 панорама, CC7 громкость группы, CC91 реверберация зала). Порядок строк = порядок
+# дорожек в партитуре: дерево, медь, ударные и клавишные, электроника, струнные. Канал 9 (ударные) не
+# используется, у каждого голоса свой канал. Оркестровка только отображает, музыкальной логики в ней нет.
+# Посадка как на сцене консерватории: первые скрипки слева, вторые левее центра, альты правее центра,
+# виолончели справа, контрабасы справа сзади; дерево по центру, челеста и фортепиано слева от центра,
+# колокольчик сзади по центру; фазы электроники разведены по краям, чтобы слышалось их расхождение.
+# Реверберация глубже у задних рядов: передние струнные и клавишные 36-46, дерево 56, контрабасы 64,
+# колокольчик 80, электроника 70-96. Меди в модели нет (ни одного голоса), группа в таблице пуста.
+GROUPS = ("Дерево", "Медь", "Ударные и клавишные", "Электроника", "Струнные")
+SEATING = (
+    # голос, группа,               подпись,                          канал, GM, pan, vol, rev
+    ("cl",    "Дерево",              "Кларнет in A: Вопрос C",         6,  71,  64,  92,  56),
+    ("bell",  "Ударные и клавишные", "Колокольчик",                    8,  14,  72,  70,  80),
+    ("cel",   "Ударные и клавишные", "Челеста: R(A)",                  7,   8,  30,  78,  44),
+    ("pf",    "Ударные и клавишные", "Фортепиано",                     1,   0,  52,  96,  36),
+    ("pfR",   "Ударные и клавишные", "Фортепиано: R(A)",               2,   0,  52,  90,  36),
+    ("hum",   "Электроника",         "Электроника: синусовый гул",    11,  89,  64,  68,  96),
+    ("glass", "Электроника",         "Электроника: стеклянный пэд",   12,  92,  44,  66,  88),
+    ("echo",  "Электроника",         "Электроника: эхо T(R(A))",      13,  98,  84,  66,  92),
+    ("ph1",   "Электроника",         "Электроника: фаза 1",           14,  98,  12,  72,  70),
+    ("ph2",   "Электроника",         "Электроника: фаза 2",           15,  98, 116,  72,  70),
+    ("vn1",   "Струнные",            "Скрипка I",                      4,  40,  16, 102,  40),
+    ("vn2",   "Струнные",            "Скрипка II",                     5,  40,  42,  98,  42),
+    ("va",    "Струнные",            "Альт: Память B",                 3,  41,  86, 100,  44),
+    ("vc",    "Струнные",            "Виолончель: Личность A",         0,  42, 104, 106,  46),
+    ("cb",    "Струнные",            "Бас",                           10,  43, 120,  96,  64),
+)
+
+
+def seat_name(group, label):
+    """Имя дорожки в оркестровке: группа и инструмент (у электроники группа уже в подписи)."""
+    return label if label.startswith(group) else f"{group} · {label}"
+
+
+# Оркестровка: логический голос -> (канал, программа GM, имя дорожки, CC10, CC7, CC91). Дорожки в порядке
+# партитуры; четыре последних числа пишутся в начале каждой дорожки вместе с программой.
+ORCHESTRATION_FULL = {v: (ch, prog, seat_name(grp, label), pan, vol, rev)
+                      for v, grp, label, ch, prog, pan, vol, rev in SEATING}
+SEAT_GROUP = {v: grp for v, grp, *_r in SEATING}
+# Черновой скелет: те же голоса на тех же каналах (порядок дорожек по каналам), у всех программа 0 GM
+# (рояль), подписи без групп, без панорамы, громкости и реверберации
+ORCHESTRATION_DRAFT_PIANO = {v: (ch, 0, label) for v, _g, label, ch, _p, _pan, _vol, _rev
+                             in sorted(SEATING, key=lambda r: r[3])}
+MODEL_VOICES = tuple(ORCHESTRATION_DRAFT_PIANO)
+assert len({c for c, *_r in ORCHESTRATION_FULL.values()}) == len(ORCHESTRATION_FULL)
+assert all(0 <= c <= 15 and c != 9 for c, *_r in ORCHESTRATION_FULL.values())
+assert all(r[1] in GROUPS for r in SEATING) and [GROUPS.index(r[1]) for r in SEATING] == sorted(GROUPS.index(r[1]) for r in SEATING)
+assert all(0 <= x <= 127 for r in SEATING for x in r[5:])
 
 MAJOR = [0, 2, 4, 5, 7, 9, 11]
 TONIC = {"Bb": 10, "F": 5, "C": 0, "G": 7, "D": 2, "A": 9}
@@ -438,9 +467,13 @@ def write_midi(path, parts, orch, gap=2.0, keys=False, chords=False, pivots=Fals
     used = [k for k in orch if any(pt.ev.get(k) for pt in parts)]
     note_events = {}
     for k in used:
-        ch, prog, name = orch[k]
-        ev = [(0, 0, meta(0x03, name.encode("utf-8"))), (0, 1, bytes([0xC0 | ch, prog])),
-              (0, 1, bytes([0xB0 | ch, 11, 96]))]
+        ch, prog, name, *mix = orch[k]
+        ev = [(0, 0, meta(0x03, name.encode("utf-8"))), (0, 1, bytes([0xC0 | ch, prog]))]
+        if mix:  # оркестровка: CC10 панорама, CC7 громкость группы, CC91 реверберация зала
+            pan, vol, rev = mix
+            ev += [(0, 1, bytes([0xB0 | ch, 10, pan])), (0, 1, bytes([0xB0 | ch, 7, vol])),
+                   (0, 1, bytes([0xB0 | ch, 91, rev]))]
+        ev.append((0, 1, bytes([0xB0 | ch, 11, 96])))
         n_model = 0
         arcs, off = [], 0.0
         for pt in parts:
@@ -1044,7 +1077,7 @@ def apply_pivot_holds(layer):
     return parts, report
 
 
-def suite_layers(parts, orch):
+def suite_layers(parts, orch, build_orch=None):
     """Три сборки: (ключ, части слоя, оркестровка, доп. параметры write_midi). Стыки через удержание
     тоники: на полотне первый аккорд каждой следующей части стоит в том же расположении, что последний
     аккорд предыдущей, и четыре голоса тянутся через стык одной нотой."""
@@ -1054,16 +1087,17 @@ def suite_layers(parts, orch):
         canvas.append(q)
         first = q.voicings[-1]
     out = []
+    # сборка для оркестровки (build) всегда в полной оркестровке, остальные слои в режиме orch
     for key, layer, o, kw in (("harmony", canvas, CANVAS_ORCH, {"chords": True}),
                               ("melody", [build_melody_layer(pt) for pt in parts], orch, {}),
-                              ("build", parts, orch, {})):
+                              ("build", parts, build_orch or orch, {})):
         held, report = apply_pivot_holds(layer)
         out.append((key, held, o, dict(kw, pivots=report)))
     return out
 
 
-def write_suites(out, parts, orch):
-    for key, layer, o, kw in suite_layers(parts, orch):
+def write_suites(out, parts, orch, build_orch=None):
+    for key, layer, o, kw in suite_layers(parts, orch, build_orch):
         rep_ = kw.pop("pivots")
         write_midi(out / SUITE_FILES[key], layer, o, gap=0.0, keys=True, pivots=True, **kw)
         print(f"{SUITE_FILES[key]}: {sum(pt.length for pt in layer):.0f} c, удержаний на стыках "
@@ -1098,7 +1132,7 @@ def main():
         print(f"{f}: {pt.length:.0f} c")
     write_midi(out / "0_syuita_celikom.mid", parts, orch)
     print(f"0_syuita_celikom.mid: {total + 2 * len(parts):.0f} c")
-    write_suites(out, parts, orch)
+    write_suites(out, parts, orch, ORCHESTRATION_FULL)
 
 
 if __name__ == "__main__":

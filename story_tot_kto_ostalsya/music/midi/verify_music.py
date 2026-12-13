@@ -15,8 +15,17 @@
    на полотне через стык тянутся все четыре голоса и на стыке нет новых атак, ключевые знаки, темп и размер каждой части на её начале, нота в ноту
    совпадение со своим слоем модели (полотно H(t), мелодический слой, все голоса модели), в полотне
    бас аккорда в басу и все звуки аккорда, в мелодии нет нот аккомпанемента, баса, пунктов и колокольчика.
+6. Оркестровка (таблица SEATING в generate.py, одна на все оркестрованные файлы: сборка для оркестровки в
+   папке и все файлы режима FULL): у каждого голоса свой канал (в файле нет двух дорожек на одном канале,
+   канал 9 не занят), в начале каждой дорожки по одному разу программа GM, CC10 панорама, CC7 громкость,
+   CC91 реверберация и CC11, значения равны таблице посадки; дорожки идут группами в порядке партитуры
+   (дерево, медь, ударные и клавишные, электроника, струнные), имя дорожки с группой; сама таблица
+   проверена по сцене консерватории (скрипки I слева, II левее центра, альты правее центра, виолончели
+   справа, контрабасы справа сзади, дерево по центру; струнные полнее дерева, колокольчик и челеста тише,
+   задние ряды глубже по реверберации; таблица в README.md равна SEATING). В черновых файлах панорамы, CC7 и CC91 нет.
 Код возврата 1, если есть хотя бы одна ошибка.
 """
+import re
 import struct
 import sys
 import tempfile
@@ -107,6 +116,69 @@ def midi_stats(path, expect_prog0, label):
     return notes_per_track, overlaps
 
 
+def seating_checks():
+    """Таблица посадки оркестра: сцена консерватории, баланс групп, глубина зала."""
+    S = {r[0]: dict(group=r[1], ch=r[3], prog=r[4], pan=r[5], vol=r[6], rev=r[7]) for r in g.SEATING}
+    check(len(S) == len(g.SEATING) and set(S) == set(g.MODEL_VOICES), "таблица посадки: голоса не совпали с моделью")
+    check(len({v["ch"] for v in S.values()}) == len(S) and 9 not in {v["ch"] for v in S.values()},
+          "таблица посадки: каналы не уникальны или занят канал 9")
+    pan = {k: v["pan"] for k, v in S.items()}
+    check(pan["vn1"] <= 24 and 30 <= pan["vn2"] <= 50 and 76 <= pan["va"] <= 96 and pan["vc"] >= 96 and pan["cb"] >= 110,
+          "посадка струнных не по сцене консерватории")
+    check(pan["vn1"] < pan["vn2"] < 64 < pan["va"] < pan["vc"] < pan["cb"], "порядок струнных слева направо")
+    check(56 <= pan["cl"] <= 72, "дерево не по центру")
+    check(pan["cel"] <= 40 and 40 <= pan["pf"] <= 60 and pan["pf"] == pan["pfR"] and 56 <= pan["bell"] <= 88,
+          "клавишные и колокольчик не на своих местах")
+    check(pan["ph1"] <= 20 and pan["ph2"] >= 108, "фазы электроники не разведены по краям")
+    vol = {k: v["vol"] for k, v in S.items()}
+    strings = [vol[k] for k in ("vn1", "vn2", "va", "vc", "cb")]
+    check(min(strings) >= vol["cl"] and vol["bell"] < vol["cel"] < vol["cl"], "баланс групп: струнные полнее, колокольчик и челеста тише")
+    check(all(vol[k] < vol["cl"] for k in ("hum", "glass", "echo", "ph1", "ph2")), "электроника тише дерева и струнных")
+    rev = {k: v["rev"] for k, v in S.items()}
+    front = [rev[k] for k in ("vn1", "vn2", "va", "vc", "pf", "pfR", "cel")]
+    check(max(front) < rev["cl"] < rev["cb"] < rev["bell"], "реверберация: передние ряды < дерево < контрабасы < колокольчик")
+    readme = (HERE / "README.md").read_text(encoding="utf-8")
+    for vo, grp, label, ch, prog, pn, vl, rv in g.SEATING:  # таблица в README равна SEATING
+        row = re.compile(rf"^\| {re.escape(grp)} \| {re.escape(label)} \| {prog} [^|]+ \| {ch} \| {pn} \| {vl} \| {rv} \|$", re.M)
+        check(bool(row.search(readme)), f"README.md: строка посадки {vo} не равна таблице SEATING")
+    gi = [g.GROUPS.index(r[1]) for r in g.SEATING]
+    check(gi == sorted(gi), "группы дорожек не в порядке партитуры")
+
+
+def mix_checks(path, orch, label, orchestrated):
+    """Каждый голос на своём канале, в начале дорожки программа и CC10/CC7/CC91/CC11 из таблицы посадки."""
+    tracks = parse(path)[1:]
+    by_name = {orch[k][2]: (k, orch[k]) for k in orch}
+    chans = [tr["ev"][0][1] & 0x0F for tr in tracks if tr["ev"]]
+    check(len(chans) == len(set(chans)), f"{label}: два голоса на одном канале {sorted(chans)}")
+    gidx = []
+    for tr in tracks:
+        mix = {}
+        for t, st, a in tr["ev"]:
+            if st & 0xF0 == 0xB0 and a[0] in (7, 10, 91):
+                mix.setdefault(a[0], []).append((t, a[1]))
+        if not orchestrated:
+            check(not mix, f"{label}: {tr['name']}: в чернового файле CC7, CC10 или CC91 {mix}")
+            continue
+        check(tr["name"] in by_name, f"{label}: дорожка {tr['name']} не из таблицы")
+        if tr["name"] not in by_name:
+            continue
+        k, (ch, prog, _n, pan, vol, rev) = by_name[tr["name"]]
+        grp = g.SEAT_GROUP[k]
+        gidx.append(g.GROUPS.index(grp))
+        check(tr["name"].startswith(grp), f"{label}: {tr['name']}: в имени нет группы {grp}")
+        check({e[1] & 0x0F for e in tr["ev"]} == {ch}, f"{label}: {tr['name']}: канал не {ch}")
+        pc = [(t, a[0]) for t, st, a in tr["ev"] if st & 0xF0 == 0xC0]
+        check(pc == [(0, prog)], f"{label}: {tr['name']}: программа {pc}, нужна {prog} в начале")
+        for cc, want, nm in ((10, pan, "CC10"), (7, vol, "CC7"), (91, rev, "CC91")):
+            check(mix.get(cc) == [(0, want)], f"{label}: {tr['name']}: {nm} {mix.get(cc)}, нужно [(0, {want})]")
+        cc11 = [(t, a[1]) for t, st, a in tr["ev"] if st & 0xF0 == 0xB0 and a[0] == 11]
+        check(bool(cc11) and cc11[0][0] == 0, f"{label}: {tr['name']}: нет CC11 в начале")
+    if orchestrated:
+        check(gidx == sorted(gidx), f"{label}: дорожки не по группам в порядке партитуры")
+    return len(tracks)
+
+
 def notes_by_track(path):
     """{имя дорожки: отсортированный список (тик атаки, высота, сила)}."""
     out = {}
@@ -140,9 +212,13 @@ def expected_notes(parts, orch):
     return {k: sorted(v) for k, v in out.items()}
 
 
-def suite_checks(folder, prog0, orch, parts, label):
+def model_tracks_names(parts, o):
+    return {o[k][2] for pt in parts for k in pt.ev if pt.ev[k]}
+
+
+def suite_checks(folder, prog0, orch, parts, label, build_orch):
     """Пункт 5: три сборки без искусственных пауз."""
-    layers = {key: (layer, o, kw) for key, layer, o, kw in g.suite_layers(parts, orch)}
+    layers = {key: (layer, o, kw) for key, layer, o, kw in g.suite_layers(parts, orch, build_orch)}
     titles = [pt.title for pt in parts]
     starts = [int(round(x * g.TPQ)) for x in g.seam_offsets(parts)]
     pivots = [g.pivot_label(a, b) for a, b in zip(parts, parts[1:])]
@@ -153,7 +229,8 @@ def suite_checks(folder, prog0, orch, parts, label):
         check(path.exists(), f"{lab}: файла нет")
         if not path.exists():
             continue
-        stats, ov = midi_stats(path, prog0 if key != "harmony" else True, lab)
+        stats, ov = midi_stats(path, {"harmony": True, "melody": prog0, "build": False}[key], lab)
+        mix_checks(path, layers[key][1], lab, key == "build" or (key == "melody" and not prog0))
         total_overlaps += ov
         layer, o, kw_ = layers[key]
         # нота в ноту со своим слоем, части встык (gap 0)
@@ -232,11 +309,11 @@ def suite_checks(folder, prog0, orch, parts, label):
                 for k in pt.ev:
                     for s_, _d, x, _v, lid in pt.ev[k]:
                         if pt.roles.get(lid) != "melody":
-                            nonmel.add((orch[k][2], int(round((off + s_) * g.TPQ)), x))
+                            nonmel.add((o[k][2], int(round((off + s_) * g.TPQ)), x))
             leaked = [(n, t, x) for n, lst in got.items() for t, x, _v in lst if (n, t, x) in nonmel]
             check(not leaked, f"{lab}: в мелодии ноты не мелодического слоя {leaked[:5]}")
         if key == "build":
-            model_tracks = {orch[k][2] for pt in parts for k in pt.ev if pt.ev[k]}
+            model_tracks = model_tracks_names(parts, o)
             check(set(got) == model_tracks, f"{lab}: дорожки {sorted(got)} вместо {sorted(model_tracks)}")
         print(f"{lab}: дорожек {ntracks}, нот {sum(c for _n, c, _s in stats)}, начала частей "
               f"{[t / g.TPQ for t, _m in pm]} долей, стыков с зазором {len(gaps)}, "
@@ -249,6 +326,7 @@ def main():
     parts = [g.build_movement_model(n) for n in range(1, 7)]
     for pt in parts:
         g.sanitize_model(pt)
+    seating_checks()
     # 1: H(t), пять областей
     print("Гармоническая функция времени H(t), пять областей:")
     total_err = 0
@@ -277,11 +355,12 @@ def main():
             for pt, f in zip(ps, FILES[1:]):
                 g.write_midi(tmp / f, [pt], g.ORCHESTRATION_FULL)
             g.write_midi(tmp / FILES[0], ps, g.ORCHESTRATION_FULL)
-            g.write_suites(tmp, ps, g.ORCHESTRATION_FULL)
+            g.write_suites(tmp, ps, g.ORCHESTRATION_FULL, g.ORCHESTRATION_FULL)
             folder = tmp
         equal = 0
         for f in FILES:
             stats, ov = midi_stats(folder / f, prog0, f"{label}/{f}")
+            mix_checks(folder / f, orch, f"{label}/{f}", not prog0)
             total_overlaps += ov
             sel = parts if f == FILES[0] else [parts[FILES.index(f) - 1]]
             want, got = expected_notes(sel, orch), notes_by_track(folder / f)
@@ -298,7 +377,7 @@ def main():
                 print(f"{label}/{f}: дорожек {len(stats)}, нот {sum(c for _n, c, _s in stats)}, "
                       f"максимальный шаг CC11 {max(s for _n, c, s in stats)}")
         print(f"{label}: дорожек, совпавших с моделью нота в ноту: {equal}")
-        total_overlaps += suite_checks(folder, prog0, orch, parts, label)
+        total_overlaps += suite_checks(folder, prog0, orch, parts, label, g.ORCHESTRATION_FULL)
     print(f"Пересечений одной высоты на канале во всех файлах (оба режима): {total_overlaps}")
     # К1: унисон C#5 на пятой ноте виолончели и R(A)
     p6 = parts[5]
